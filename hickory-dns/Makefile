@@ -12,11 +12,11 @@ PKG_HASH:=b4ec410d78da15749649a402bf037773333b5798fc01bd06170b3e9dfe1ad533
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-8291ada9fc3b22ab0bc92d3f2baea9d447e37092
 
-PKG_BUILD_DEPENDS:=rust/host
+PKG_BUILD_DEPENDS:=rust/host cmake/host
 PKG_BUILD_PARALLEL:=1
 
 RUST_PKG_LOCKED:=0
-RUST_PKG_FEATURES:=resolver,tls-ring,https-ring,quic-ring,h3-ring,rustls-platform-verifier,sqlite,prometheus-metrics,dnssec-ring
+RUST_PKG_FEATURES:=resolver,tls-aws-lc-rs,https-aws-lc-rs,quic-aws-lc-rs,h3-aws-lc-rs,rustls-platform-verifier,sqlite,prometheus-metrics,dnssec-aws-lc-rs
 
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
