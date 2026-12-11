@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=hickory-dns
 PKG_VERSION:=2026.12.09~dcd2fe0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 HICKORY_COMMIT:=dcd2fe0d15742e4280521fa8975ac530cac6e3bd
 
@@ -12,14 +12,20 @@ PKG_HASH:=119f40bb4acf46f23c7dcb1cfe48a657891aa2fccacf15ec4f48c787f2c818c8
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-dcd2fe0d15742e4280521fa8975ac530cac6e3bd
 
-PKG_BUILD_DEPENDS:=rust/host cmake/host
+# rust/host vs libstd-rust is added conditionally by rust-package.mk
+# (RUST_PKG_BUILD_DEPENDS) depending on the Rust toolchain selection.
+PKG_BUILD_DEPENDS:=cmake/host
 PKG_BUILD_PARALLEL:=1
 
 RUST_PKG_LOCKED:=0
 RUST_PKG_FEATURES:=resolver,tls-aws-lc-rs,https-aws-lc-rs,quic-aws-lc-rs,h3-aws-lc-rs,rustls-platform-verifier,sqlite,prometheus-metrics,dnssec-aws-lc-rs
 
 include $(INCLUDE_DIR)/package.mk
-include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
+include $(INCLUDE_DIR)/rust-package.mk
+
+# The upstream tarball is not vendored; let cargo fetch crates online
+# instead of forcing --offline like the core defaults do.
+CARGO_PKG_ARGS:=
 
 # Derive Rust CPU flags from TARGET_CFLAGS (e.g. -mcpu=cortex-a53+crc+crypto)
 _comma:=,
@@ -39,7 +45,7 @@ define Package/hickory-dns
   SUBMENU:=IP Addresses and Names
   TITLE:=A plug-in DNS forwarder/splitter
   URL:=https://github.com/hickory-dns/hickory-dns
-  DEPENDS:=$(RUST_ARCH_DEPENDS)
+  DEPENDS:=$(RUST_PKG_DEPENDS)
 endef
 
 define Build/Compile
