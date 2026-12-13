@@ -100,16 +100,16 @@ struct Cli {
     /// Base NDP probe interval in seconds, applied to both GUA and ULA
     /// (0 disables the keepalive worker for both families)
     #[clap(long, default_value = "30", value_parser = clap::value_parser!(u64).range(0..=86400))]
-    keepalive_gua_interval: u64,
+    keepalive_interval: u64,
 
     /// Maximum candidates retained per MAC, counted separately for GUA and ULA
     /// (0 disables the keepalive worker for both families)
     #[clap(long, default_value = "8")]
-    keepalive_gua_per_host: usize,
+    keepalive_per_host: usize,
 
     /// Seconds without REACHABLE confirmation before retiring a GUA or ULA candidate
     #[clap(long, default_value = "1800", value_parser = clap::value_parser!(u64).range(1..=604800))]
-    keepalive_gua_retention: u64,
+    keepalive_retention: u64,
 
     /// Maximum number of ULA AAAA records to publish per host (oldest pruned first)
     #[clap(long, default_value = "1")]
@@ -470,16 +470,16 @@ async fn main() -> anyhow::Result<()> {
     let private_subnet_v4 = args.private_subnet_v4;
     let private_subnet_v6 = !args.publish_gua;
     let keepalive_enabled = (args.keepalive_gua || args.keepalive_ula)
-        && args.keepalive_gua_interval > 0
-        && args.keepalive_gua_per_host > 0;
+        && args.keepalive_interval > 0
+        && args.keepalive_per_host > 0;
     let managed = keepalive::Managed::default();
     let mut keepalive_task = keepalive_enabled.then(|| {
         tokio::spawn(keepalive::run(
             keepalive::Config {
                 iface: args.router_iface.clone(),
-                interval_secs: args.keepalive_gua_interval,
-                per_host: args.keepalive_gua_per_host,
-                retention_secs: args.keepalive_gua_retention,
+                interval_secs: args.keepalive_interval,
+                per_host: args.keepalive_per_host,
+                retention_secs: args.keepalive_retention,
                 track_gua: args.keepalive_gua,
                 track_ula: args.keepalive_ula,
             },

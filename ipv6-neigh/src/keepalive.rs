@@ -742,8 +742,9 @@ mod tests {
     fn cli_parameters_preserve_safe_keepalive_defaults() {
         use clap::Parser;
         let args = crate::Cli::try_parse_from(["ipv6-neigh", "--keepalive-gua"]).unwrap();
-        assert_eq!(args.keepalive_gua_per_host, 8);
-        assert_eq!(args.keepalive_gua_retention, 1800);
+        assert_eq!(args.keepalive_per_host, 8);
+        assert_eq!(args.keepalive_retention, 1800);
+        assert_eq!(args.keepalive_interval, 30);
         // ULA maintenance is opt-in: enabling GUA keepalive must not change it.
         assert!(!args.keepalive_ula);
         assert!(
@@ -751,17 +752,33 @@ mod tests {
                 .unwrap()
                 .keepalive_ula
         );
-        assert!(
-            crate::Cli::try_parse_from(["ipv6-neigh", "--keepalive-gua-retention", "0"]).is_err()
-        );
+        assert!(crate::Cli::try_parse_from(["ipv6-neigh", "--keepalive-retention", "0"]).is_err());
         assert!(
             crate::Cli::try_parse_from([
                 "ipv6-neigh",
-                "--keepalive-gua-interval",
+                "--keepalive-interval",
                 "18446744073709551615"
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn retired_keepalive_flag_names_are_rejected() {
+        use clap::Parser;
+        // The tuning flags were renamed when they started governing both
+        // families.  No aliases: a stale args file must fail loudly rather
+        // than silently start with the wrong cadence.
+        for flag in [
+            "--keepalive-gua-interval",
+            "--keepalive-gua-per-host",
+            "--keepalive-gua-retention",
+        ] {
+            assert!(
+                crate::Cli::try_parse_from(["ipv6-neigh", flag, "30"]).is_err(),
+                "{flag} must no longer be accepted"
+            );
+        }
     }
 
     #[test]
