@@ -226,7 +226,7 @@ start_service() {
     [ "$enabled" = "1" ] || return 0
     config_get iface main iface lan
     config_get subnets main subnet
-    config_get_bool keepalive_ula main keepalive_ula 0
+    config_get_bool keepalive_ula main keepalive_ula 1
     KEEPALIVE_ULA=$keepalive_ula
 
     prepare_config_dir
