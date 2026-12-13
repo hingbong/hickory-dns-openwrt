@@ -6,6 +6,11 @@ config hickory-dns 'main'
 	# reverse zones are generated for every interface (see below).
 	option iface 'lan'
 
+	# Let the ipv6-neigh keepalive worker also maintain ULA neighbours.
+	# Off by default: it takes over probing DNS-published ULAs from the DNS
+	# scheduler, which changes their probe cadence.
+	option keepalive_ula '0'
+
 	# One reverse zone is generated for every IPv4 address on every
 	# interface that is not loopback and does not carry the default route.
 	# Add subnets that are not configured on any interface here; CIDR

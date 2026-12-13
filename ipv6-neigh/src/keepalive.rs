@@ -139,31 +139,38 @@ impl Candidates {
             return;
         }
         // Quota is per (MAC, address family) so a full GUA set cannot starve ULA.
-        let family = family_of(&addr);
+        // Guard here as well as in Scope::permits so a direct caller can never
+        // park an unmaintainable address in a shared "no family" quota bucket.
+        let Some(family) = family_of(&addr) else {
+            return;
+        };
         if self
             .entries
             .iter()
-            .filter(|(other, entry)| entry.mac == mac && family_of(other) == family)
+            .filter(|(other, entry)| entry.mac == mac && family_of(other) == Some(family))
             .count()
             >= config.per_host
         {
             // Confirmed rotation can replace a candidate never confirmed at all.
             // Repeated dump order cannot displace other confirmed addresses.
-            let victim = (state == NeighbourState::Reachable)
+            let evict = (state == NeighbourState::Reachable)
                 .then(|| {
                     self.entries
                         .iter()
                         .filter(|(other, e)| {
-                            e.mac == mac && family_of(other) == family && e.last_confirmed.is_none()
+                            e.mac == mac
+                                && family_of(other) == Some(family)
+                                && e.last_confirmed.is_none()
                         })
                         .min_by_key(|(addr, e)| (e.first_seen, **addr))
                         .map(|(addr, _)| *addr)
                 })
                 .flatten();
-            let Some(victim) = victim else {
+            if let Some(victim) = evict {
+                self.entries.remove(&victim);
+            } else {
                 return;
-            };
-            self.entries.remove(&victim);
+            }
         }
         self.tombstones.remove(&key);
         self.entries.insert(
@@ -906,6 +913,26 @@ mod tests {
             now,
             &config,
         );
+        assert_eq!(table.entries.len(), 2);
+    }
+    #[test]
+    fn unmaintainable_addresses_never_enter_candidates() {
+        // observe() is reachable directly, so it must not rely on Scope::permits
+        // to reject families keepalive cannot maintain.
+        let mut table = Candidates::default();
+        let config = config();
+        let now = Instant::now();
+        for ip in ["fe80::1", "ff02::1", "::1", "fec0::1"] {
+            let addr: Ipv6Addr = ip.parse().unwrap();
+            assert_eq!(family_of(&addr), None, "{ip}");
+            table.observe(addr, MAC, NeighbourState::Reachable, now, &config);
+            assert!(!table.entries.contains_key(&addr), "{ip}");
+            assert!(table.tombstones.is_empty(), "{ip}");
+        }
+        // The guard must not disturb legitimate admission for either family.
+        let ula: Ipv6Addr = "fd12:3456:789a::5".parse().unwrap();
+        table.observe(addr(1), MAC, NeighbourState::Reachable, now, &config);
+        table.observe(ula, MAC, NeighbourState::Reachable, now, &config);
         assert_eq!(table.entries.len(), 2);
     }
     #[test]

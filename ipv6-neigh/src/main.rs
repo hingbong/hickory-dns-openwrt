@@ -97,15 +97,17 @@ struct Cli {
     #[clap(long)]
     keepalive_ula: bool,
 
-    /// Base NDP probe interval in seconds (0 disables GUA keepalive)
+    /// Base NDP probe interval in seconds, applied to both GUA and ULA
+    /// (0 disables the keepalive worker for both families)
     #[clap(long, default_value = "30", value_parser = clap::value_parser!(u64).range(0..=86400))]
     keepalive_gua_interval: u64,
 
-    /// Maximum GUA candidates retained per MAC (0 disables GUA keepalive)
+    /// Maximum candidates retained per MAC, counted separately for GUA and ULA
+    /// (0 disables the keepalive worker for both families)
     #[clap(long, default_value = "8")]
     keepalive_gua_per_host: usize,
 
-    /// Seconds without REACHABLE confirmation before retiring a GUA candidate
+    /// Seconds without REACHABLE confirmation before retiring a GUA or ULA candidate
     #[clap(long, default_value = "1800", value_parser = clap::value_parser!(u64).range(1..=604800))]
     keepalive_gua_retention: u64,
 
@@ -288,11 +290,14 @@ async fn load_initial_leases() -> op::Leases {
 
 /// Whether a newly REACHABLE address may be published to DNS.
 ///
-/// At `max_ula_per_host` the already-registered ULA is kept unless the new
-/// address is the DHCPv6-preferred one for this MAC.  This is what stops two
-/// live addresses from swapping on every NUD refresh; more frequent REACHABLE
-/// observations (for example from keepalive probing ULA) therefore cannot cause
-/// DNS churn for the same host.
+/// Only ULA is capped.  At `max_ula_per_host` the already-registered ULA is kept
+/// unless the new address is the DHCPv6-preferred one for this MAC.  This is what
+/// stops two live addresses from swapping on every NUD refresh; more frequent
+/// REACHABLE observations (for example from keepalive probing ULA) therefore
+/// cannot cause DNS churn for the same host.
+///
+/// `max_ula_per_host == 0` disables ULA publishing, but that is enforced by
+/// `try_register_neigh`; this gate never has to special-case it.
 fn admits_new_record(
     neigh: &Neigh,
     hostname: &str,
@@ -300,14 +305,14 @@ fn admits_new_record(
     preferred_v6: &HashMap<String, Ipv6Addr>,
     max_ula_per_host: usize,
 ) -> bool {
-    let new_ula = match &neigh.inet {
-        NeighbourAddress::Inet6(addr) if if_ipv6_in_private_subnet(addr) => Some(*addr),
-        _ => None,
+    let NeighbourAddress::Inet6(addr) = &neigh.inet else {
+        return true;
     };
-    let at_limit = new_ula.is_some() && ula_at_limit(registered, hostname, max_ula_per_host);
-    let prefer =
-        new_ula.is_some_and(|addr| prefers_new_ula(&neigh.mac, addr, registered, preferred_v6));
-    !(at_limit && !prefer)
+    if !if_ipv6_in_private_subnet(addr) {
+        return true;
+    }
+    !ula_at_limit(registered, hostname, max_ula_per_host)
+        || prefers_new_ula(&neigh.mac, *addr, registered, preferred_v6)
 }
 
 /// Register a new REACHABLE neighbour in DNS and add to the registered map.
