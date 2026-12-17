@@ -487,6 +487,7 @@ fn cached_neighbours(observer: &Observer, private_subnet_v4: bool) -> Option<Vec
 fn status_registered(
     registered: &HashMap<(String, String), RegisteredEntry>,
     now: Instant,
+    probe_interval: u64,
 ) -> serde_json::Value {
     let mut rows: Vec<(&str, &str, &RegisteredEntry)> = registered
         .iter()
@@ -496,6 +497,13 @@ fn status_registered(
     let entries: Vec<_> = rows
         .into_iter()
         .map(|(hostname, ip, entry)| {
+            // A zero probe interval disables probing, so no next probe is scheduled.
+            let next_probe_in_secs = (probe_interval > 0).then(|| {
+                entry
+                    .next_probe_due
+                    .saturating_duration_since(now)
+                    .as_secs()
+            });
             serde_json::json!({
                 "hostname": hostname,
                 "ip": ip,
@@ -504,10 +512,7 @@ fn status_registered(
                 "last_confirmed_ago_secs": now
                     .saturating_duration_since(entry.last_confirmed)
                     .as_secs(),
-                "next_probe_in_secs": entry
-                    .next_probe_due
-                    .saturating_duration_since(now)
-                    .as_secs(),
+                "next_probe_in_secs": next_probe_in_secs,
             })
         })
         .collect();
@@ -817,28 +822,30 @@ async fn main() -> anyhow::Result<()> {
                             // Probe once on first delivery, including startup replay.
                             // Repeated calibration does not send additional probes.
                             if first_seen && needs_discovery_probe(neigh.state) {
-                                let result: Result<bool, String> = match &neigh.inet {
-                                    NeighbourAddress::Inet6(addr) => prober
-                                        .send_icmpv6_echo(*addr, neigh.ifindex)
-                                        .map(|_| true)
-                                        .map_err(|error| error.to_string()),
+                                match &neigh.inet {
+                                    NeighbourAddress::Inet6(addr) => {
+                                        if let Err(error) =
+                                            prober.send_icmpv6_echo(*addr, neigh.ifindex)
+                                        {
+                                            warn!(
+                                                "discovery probe failed for {}: {}",
+                                                ip_str, error
+                                            );
+                                        }
+                                    }
                                     NeighbourAddress::Inet(addr) => {
                                         let ip = IpAddr::V4(*addr);
-                                        let result = probe::probe_known_from_cache(
+                                        let result = probe::probe_known_neighbour(
                                             &handle,
-                                            &observer,
                                             neigh.ifindex,
                                             ip,
                                             &neigh.mac,
+                                            Some(neigh.state),
                                         )
                                         .await;
                                         probe_failures.report(ip, &result);
-                                        result
                                     }
                                     _ => continue,
-                                };
-                                if let Err(error) = result {
-                                    warn!("discovery probe failed for {}: {}", ip_str, error);
                                 }
                             }
 
@@ -1191,7 +1198,7 @@ async fn main() -> anyhow::Result<()> {
                         "keepalive_ula": args.keepalive_ula,
                     },
                     "active_prefixes": active_prefix_cidrs,
-                    "registered": status_registered(&registered, now),
+                    "registered": status_registered(&registered, now, probe_interval),
                     "leases": status_leases(&leases, &preferred_v6),
                     "keepalive": status_keepalive(keepalive_enabled, &managed),
                 });
@@ -1414,5 +1421,35 @@ mod tests {
             client.status_socket,
             std::path::PathBuf::from("/tmp/custom-status.sock")
         );
+    }
+
+    #[test]
+    fn status_registered_reports_null_next_probe_when_probing_is_disabled() {
+        let now = Instant::now();
+        let mut registered = HashMap::new();
+        registered.insert(
+            ("phone".to_owned(), "192.0.2.20".to_owned()),
+            RegisteredEntry {
+                hostname: "phone".to_owned(),
+                mac: "02:00:00:00:00:01".to_owned(),
+                ifindex: 3,
+                next_probe_due: now + Duration::from_secs(45),
+                last_confirmed: now,
+            },
+        );
+
+        let disabled = status_registered(&registered, now, 0);
+        let disabled_entries = disabled["entries"].as_array().unwrap();
+        assert_eq!(disabled_entries.len(), 1);
+        assert_eq!(
+            disabled_entries[0]["next_probe_in_secs"],
+            serde_json::Value::Null
+        );
+
+        let enabled = status_registered(&registered, now, 30);
+        let enabled_entries = enabled["entries"].as_array().unwrap();
+        assert_eq!(enabled_entries.len(), 1);
+        let next_probe_in_secs = enabled_entries[0]["next_probe_in_secs"].as_u64().unwrap();
+        assert!((44..=45).contains(&next_probe_in_secs));
     }
 }

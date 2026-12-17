@@ -1,7 +1,9 @@
 //! Local Unix-socket runtime status query: daemon listener task and CLI client.
 
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -9,12 +11,14 @@ use log::warn;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time;
 
 /// Number of snapshots that may wait for the daemon's main loop.
 pub(crate) const REQUEST_QUEUE_CAPACITY: usize = 8;
+/// Maximum number of status client connections served concurrently.
+const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One-shot responder supplied by a client connection to the main loop.
@@ -25,7 +29,8 @@ pub(crate) type StatusRequest = oneshot::Sender<Value>;
 ///
 /// # Errors
 ///
-/// Returns an error if the existing path is not a socket or if binding fails.
+/// Returns an error if the existing path is not a socket, if binding fails, or
+/// if the new socket's permissions cannot be restricted to the owner.
 pub(crate) async fn start_listener(
     path: &Path,
     requests: mpsc::Sender<StatusRequest>,
@@ -33,6 +38,14 @@ pub(crate) async fn start_listener(
     prepare_socket_path(path).await?;
     let listener = UnixListener::bind(path)
         .with_context(|| format!("failed to bind status socket {}", path.display()))?;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .await
+        .with_context(|| {
+            format!(
+                "failed to set permissions on status socket {}",
+                path.display()
+            )
+        })?;
     Ok(tokio::spawn(accept_loop(listener, requests)))
 }
 
@@ -57,11 +70,17 @@ async fn prepare_socket_path(path: &Path) -> anyhow::Result<()> {
 }
 
 async fn accept_loop(listener: UnixListener, requests: mpsc::Sender<StatusRequest>) {
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     loop {
         match listener.accept().await {
             Ok((stream, _peer)) => {
+                let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+                    warn!("status connection semaphore closed");
+                    break;
+                };
                 let requests = requests.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(error) = serve_connection(stream, requests).await {
                         warn!("status client connection failed: {error}");
                     }
@@ -201,6 +220,28 @@ mod tests {
         let (requests, _responses) = mpsc::channel(1);
         assert!(start_listener(&regular, requests).await.is_err());
         assert_eq!(tokio::fs::read(&regular).await.unwrap(), b"keep".to_vec());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn new_socket_is_restricted_to_owner() {
+        let path = temp_socket_path("permissions");
+        let dir = path
+            .parent()
+            .expect("socket path has a parent")
+            .to_path_buf();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let (requests, _responses) = mpsc::channel(1);
+        let listener = start_listener(&path, requests).await.unwrap();
+        let mode = tokio::fs::symlink_metadata(&path)
+            .await
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "status socket mode was {mode:#o}");
+        listener.abort();
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

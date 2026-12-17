@@ -280,29 +280,6 @@ pub(crate) async fn probe_known_neighbour(
     }
 }
 
-/// Probe `addr` through the kernel NUD state machine after consulting the
-/// cached kernel state and rejecting a stale MAC that no longer owns the IP.
-pub(crate) async fn probe_known_from_cache(
-    handle: &Handle,
-    observer: &Observer,
-    ifindex: u32,
-    addr: IpAddr,
-    mac: &str,
-) -> Result<bool, String> {
-    let lla = known_unicast_mac(mac)?;
-    let observed = observer
-        .lookup(ifindex, addr)
-        .map_err(|()| "neighbour observer not synchronized".to_owned())?;
-    let kernel_mac = observed
-        .as_ref()
-        .and_then(|entry| link_layer_mac(&entry.message));
-    if !owner_matches(&lla, kernel_mac) {
-        return Ok(false);
-    }
-    let state = observed.as_ref().map(|entry| entry.message.header.state);
-    probe_known_neighbour(handle, ifindex, addr, mac, state).await
-}
-
 fn owner_matches(known: &[u8; 6], observed: Option<&[u8]>) -> bool {
     observed.is_none_or(|mac| mac.is_empty() || mac == known.as_slice())
 }
