@@ -61,7 +61,7 @@ impl Drop for SocketFileGuard {
 /// Dropping the guard aborts the accept task and cleans up the socket file.
 pub(crate) struct ListenerGuard {
     task: JoinHandle<()>,
-    socket_file: SocketFileGuard,
+    _socket_file: SocketFileGuard,
 }
 
 impl ListenerGuard {
@@ -111,7 +111,7 @@ pub(crate) async fn start_listener(
         })?;
     Ok(ListenerGuard {
         task: tokio::spawn(accept_loop(listener, requests)),
-        socket_file,
+        _socket_file: socket_file,
     })
 }
 
