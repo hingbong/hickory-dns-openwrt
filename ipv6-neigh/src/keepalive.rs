@@ -539,9 +539,11 @@ async fn connected(
                 )
                 .await?;
                 let now = Instant::now();
+                // Snapshot the observer before locking managed to keep a single lock order.
+                let snapshot = observer.snapshot();
                 let mut candidates = managed.lock();
                 candidates.expire(now, config);
-                apply_snapshot(&mut candidates, observer.snapshot(), &updated, now, config);
+                apply_snapshot(&mut candidates, snapshot, &updated, now, config);
                 current_scope = Some(updated);
             }
             event = events.next() => {
@@ -582,13 +584,17 @@ async fn connected(
                 if scope.prefixes.is_empty() || !observer.ready() { continue; }
                 for addr in due {
                     if !scope.permits(scope.ifindex, addr) { continue; }
+                    // Only a key lookup, no dump or whole-cache clone on scheduler ticks.
+                    // Query the observer before locking managed to keep a single lock order.
+                    let looked_up = match observer.lookup(scope.ifindex, IpAddr::V6(addr)) {
+                        Err(()) => break,
+                        Ok(entry) => entry,
+                    };
                     let (mac, state) = {
                         let mut candidates = managed.lock();
-                        // Only a key lookup, no dump or whole-cache clone on scheduler ticks.
-                        match observer.lookup(scope.ifindex, IpAddr::V6(addr)) {
-                            Err(()) => break,
-                            Ok(None) => candidates.missing(addr, ""),
-                            Ok(Some(entry)) => {
+                        match looked_up {
+                            None => candidates.missing(addr, ""),
+                            Some(entry) => {
                                 if let Some((addr, mac)) = observation(&entry.message, scope) {
                                     candidates.observe(
                                         addr,

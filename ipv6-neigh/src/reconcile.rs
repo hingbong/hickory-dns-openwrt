@@ -288,7 +288,7 @@ pub(crate) async fn prune_ula_for_host(
 async fn probe_orphan(
     handle: &Handle,
     observer: &Observer,
-    prober: &Prober,
+    prober: &mut Prober,
     failures: &mut ProbeFailures,
     router_ifindex: u32,
     ip: IpAddr,
@@ -329,7 +329,7 @@ pub(crate) async fn reconcile_dns(
     active_prefixes: &[LanPrefix],
     private_subnet_v4: bool,
     private_subnet_v6: bool,
-    prober: &Prober,
+    prober: &mut Prober,
     handle: &Handle,
     observer: &Observer,
     failures: &mut ProbeFailures,
@@ -432,7 +432,8 @@ pub(crate) async fn reconcile_dns(
                 info!("reconcile: DNS orphan {} -> {}, probing", hostname, ip_str);
                 if let Ok(ip) = ip_str.parse::<IpAddr>()
                     && let Err(error) =
-                        probe_orphan(handle, observer, prober, failures, router_ifindex, ip).await
+                        probe_orphan(handle, observer, &mut *prober, failures, router_ifindex, ip)
+                            .await
                 {
                     trace!(
                         "reconcile: DNS orphan probe failed for {} -> {}: {}",
@@ -452,7 +453,8 @@ pub(crate) async fn reconcile_dns(
             if orphan_probe_sent < MAX_ORPHAN_PROBES_PER_RECONCILE && router_ifindex != 0 {
                 if let Ok(ip) = ip_str.parse::<IpAddr>()
                     && let Err(error) =
-                        probe_orphan(handle, observer, prober, failures, router_ifindex, ip).await
+                        probe_orphan(handle, observer, &mut *prober, failures, router_ifindex, ip)
+                            .await
                 {
                     trace!(
                         "reconcile: DNS orphan probe failed for {} -> {}: {}",

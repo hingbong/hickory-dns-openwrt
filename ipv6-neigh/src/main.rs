@@ -267,6 +267,44 @@ async fn option_tick(timer: &mut Option<time::Interval>) {
     }
 }
 
+/// Wait for an optional task; when absent, await forever (branch disabled).
+async fn option_join<T>(
+    task: &mut Option<tokio::task::JoinHandle<T>>,
+) -> Result<T, tokio::task::JoinError> {
+    match task {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Maximum time to wait for a DHCP lease refresh before logging a warning; the
+/// in-flight ubus call is still awaited so only one refresh is ever active.
+const LEASE_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Refresh the DHCP lease table via ubus in a blocking task.
+///
+/// # Errors
+///
+/// Returns the ubus error string, or a message if the blocking task failed.
+async fn refresh_leases() -> Result<op::Leases, String> {
+    let mut task = tokio::task::spawn_blocking(op::get_lease);
+    match tokio::time::timeout(LEASE_REFRESH_TIMEOUT, &mut task).await {
+        Ok(Ok(Ok(leases))) => Ok(leases),
+        Ok(Ok(Err(error))) => Err(error),
+        Ok(Err(error)) => Err(format!("DHCP lease refresh task failed: {error}")),
+        Err(_) => {
+            warn!("DHCP lease refresh timed out after 5s; waiting for the in-flight ubus call");
+            match task.await {
+                Ok(Ok(leases)) => Ok(leases),
+                Ok(Err(error)) => Err(error),
+                Err(error) => Err(format!(
+                    "DHCP lease refresh task failed after timeout: {error}"
+                )),
+            }
+        }
+    }
+}
+
 /// Load the initial DHCP lease table, waiting briefly for network/odhcpd.
 ///
 /// On boot the daemon can start before odhcpd publishes its ubus leases; retry
@@ -646,7 +684,7 @@ async fn main() -> anyhow::Result<()> {
         .with_ptr_zones(&ipv4_ptr_subnets, args.ptr_ula);
 
     // Create reusable ICMP probe sockets once at startup.
-    let prober = Prober::new()?;
+    let mut prober = Prober::new()?;
     let mut probe_failures = ProbeFailures::default();
 
     // Wait for the DNS server to become available before sending any updates.
@@ -725,12 +763,17 @@ async fn main() -> anyhow::Result<()> {
 
     let (status_sender, mut status_requests) =
         mpsc::channel::<status::StatusRequest>(status::REQUEST_QUEUE_CAPACITY);
-    if let Err(error) = status::start_listener(&args.status_socket, status_sender.clone()).await {
-        warn!(
-            "status socket {} unavailable: {error}",
-            args.status_socket.display()
-        );
-    }
+    let mut status_listener =
+        match status::start_listener(&args.status_socket, status_sender.clone()).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                warn!(
+                    "status socket {} unavailable: {error}",
+                    args.status_socket.display()
+                );
+                None
+            }
+        };
     // Retain a sender so a failed bind leaves the select branch idle instead of
     // spinning on a closed channel.
     let _status_sender = status_sender;
@@ -752,18 +795,14 @@ async fn main() -> anyhow::Result<()> {
 
     let mut lease_refresh_timer = time::interval(Duration::from_secs(60));
     lease_refresh_timer.tick().await;
+    let mut lease_refresh_task: Option<tokio::task::JoinHandle<Result<op::Leases, String>>> = None;
 
     loop {
         tokio::select! {
             result = &mut observer_task => {
                 return Err(anyhow::anyhow!("neighbour observer stopped: {result:?}"));
             }
-            result = async {
-                match &mut keepalive_task {
-                    Some(task) => task.await,
-                    None => std::future::pending().await,
-                }
-            } => {
+            result = option_join(&mut keepalive_task) => {
                 return Err(anyhow::anyhow!("GUA keepalive task stopped: {result:?}"));
             }
             event = neighbour_events.next() => {
@@ -999,7 +1038,7 @@ async fn main() -> anyhow::Result<()> {
                     &active_prefixes,
                     private_subnet_v4,
                     private_subnet_v6,
-                    &prober,
+                    &mut prober,
                     &handle,
                     &observer,
                     &mut probe_failures,
@@ -1134,7 +1173,15 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             _ = lease_refresh_timer.tick() => {
-                match tokio::task::spawn_blocking(op::get_lease).await {
+                if lease_refresh_task.is_some() {
+                    warn!("DHCP lease refresh still running; skipping this tick");
+                } else {
+                    lease_refresh_task = Some(tokio::spawn(refresh_leases()));
+                }
+            }
+            result = option_join(&mut lease_refresh_task) => {
+                lease_refresh_task = None;
+                match result {
                     Ok(Ok(new)) => {
                         let new_leases = new.hostnames;
                         if !new.preferred_v6.is_empty() {
@@ -1203,6 +1250,15 @@ async fn main() -> anyhow::Result<()> {
                     "keepalive": status_keepalive(keepalive_enabled, &managed),
                 });
                 let _ = responder.send(snapshot);
+            }
+            result = async {
+                match status_listener.as_mut() {
+                    Some(listener) => listener.wait().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                warn!("status socket listener stopped: {result:?}");
+                status_listener = None;
             }
         }
     }

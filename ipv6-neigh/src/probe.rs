@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use log::trace;
@@ -55,21 +54,20 @@ fn compute_icmpv4_checksum(packet: &mut [u8; 8]) {
 /// probe call-sites, avoiding the overhead of creating and destroying a raw
 /// socket for every single probe packet.
 ///
-/// Uses a process-specific ICMP id and an atomic sequence counter
+/// Uses a process-specific ICMP id and a sequence counter
 /// so that Echo Replies can be correlated back to this daemon if reply-matching
 /// is added in the future.
 ///
-/// **Serial-use only.**  `send_icmpv6_echo` / `send_icmpv4_echo` mutate the
-/// socket's bound-device state via `bind_device_by_index_*()` before each
-/// `send_to()`.  Concurrent sends from multiple tasks would race on this shared
-/// socket state.  The current single-threaded `select!` loop honours this
-/// constraint; if the daemon is ever parallelized, wrap `Prober` in a `Mutex`
-/// or switch to per-ifindex sockets.
+/// Binding a device and sending on the socket is a stateful two-step operation:
+/// `send_icmpv6_echo` / `send_icmpv4_echo` mutate the socket's bound-device
+/// state via `bind_device_by_index_*()` before each `send_to()`.  The probe
+/// methods take `&mut self`, so the compiler guarantees that only one caller
+/// uses the shared socket state at a time.
 pub(crate) struct Prober {
     v6: Socket,
     v4: Socket,
     icmp_id: u16,
-    icmp_seq: AtomicU16,
+    icmp_seq: u16,
 }
 
 impl Prober {
@@ -96,7 +94,7 @@ impl Prober {
             v6,
             v4,
             icmp_id,
-            icmp_seq: AtomicU16::new(1),
+            icmp_seq: 1,
         })
     }
 
@@ -105,11 +103,12 @@ impl Prober {
     /// # Errors
     ///
     /// Returns an error if binding the outgoing interface or sending fails.
-    pub fn send_icmpv6_echo(&self, addr: Ipv6Addr, ifindex: u32) -> std::io::Result<u16> {
+    pub fn send_icmpv6_echo(&mut self, addr: Ipv6Addr, ifindex: u32) -> std::io::Result<u16> {
         // Re-bind outgoing interface before each send (lightweight setsockopt).
         self.v6.bind_device_by_index_v6(NonZeroU32::new(ifindex))?;
 
-        let seq = self.icmp_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = self.icmp_seq;
+        self.icmp_seq = self.icmp_seq.wrapping_add(1);
         let [id_hi, id_lo] = self.icmp_id.to_be_bytes();
         let [seq_hi, seq_lo] = seq.to_be_bytes();
 
@@ -125,11 +124,12 @@ impl Prober {
     /// # Errors
     ///
     /// Returns an error if binding the outgoing interface or sending fails.
-    pub fn send_icmpv4_echo(&self, addr: Ipv4Addr, ifindex: u32) -> std::io::Result<u16> {
+    pub fn send_icmpv4_echo(&mut self, addr: Ipv4Addr, ifindex: u32) -> std::io::Result<u16> {
         // Re-bind outgoing interface before each send (lightweight setsockopt).
         self.v4.bind_device_by_index_v4(NonZeroU32::new(ifindex))?;
 
-        let seq = self.icmp_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = self.icmp_seq;
+        self.icmp_seq = self.icmp_seq.wrapping_add(1);
         let [id_hi, id_lo] = self.icmp_id.to_be_bytes();
         let [seq_hi, seq_lo] = seq.to_be_bytes();
 
@@ -144,7 +144,7 @@ impl Prober {
     /// Drain pending ICMP Echo Replies from the raw socket receive queues.
     /// Call this periodically (e.g. on each scheduler tick) to prevent kernel
     /// receive-buffer accumulation from unread replies.
-    pub fn drain_replies(&self, max: usize) {
+    pub fn drain_replies(&mut self, max: usize) {
         // 2048-byte buffer is large enough for any ICMP payload plus possible IP headers.
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 2048];
         for _ in 0..max {
