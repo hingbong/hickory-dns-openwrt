@@ -1,11 +1,11 @@
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use log::trace;
-use netlink_packet_route::neighbour::{NeighbourAttribute, NeighbourState};
+use netlink_packet_route::neighbour::{NeighbourAttribute, NeighbourMessage, NeighbourState};
 use rtnetlink::Handle;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
@@ -167,7 +167,7 @@ impl Prober {
 }
 
 /// Only inactive/unresolved dynamic states need an explicit probe.
-fn needs_ipv6_probe(state: Option<NeighbourState>) -> bool {
+fn needs_probe(state: Option<NeighbourState>) -> bool {
     matches!(
         state,
         None | Some(
@@ -179,7 +179,7 @@ fn needs_ipv6_probe(state: Option<NeighbourState>) -> bool {
     )
 }
 
-fn known_unicast_mac(mac: &str) -> Result<[u8; 6], String> {
+pub(crate) fn known_unicast_mac(mac: &str) -> Result<[u8; 6], String> {
     let bytes = parse_mac(mac).ok_or_else(|| format!("invalid mac {mac}"))?;
     let [first, ..] = bytes;
     if bytes == [0; 6] || (first & 1) != 0 {
@@ -188,17 +188,26 @@ fn known_unicast_mac(mac: &str) -> Result<[u8; 6], String> {
     Ok(bytes)
 }
 
+/// Extract the link-layer address carried by a neighbour message, if present.
+#[must_use = "link-layer address is discarded"]
+pub(crate) fn link_layer_mac(message: &NeighbourMessage) -> Option<&[u8]> {
+    message.attributes.iter().find_map(|attr| match attr {
+        NeighbourAttribute::LinkLayerAddress(mac) => Some(mac.as_slice()),
+        _ => None,
+    })
+}
+
 /// Bounded, per-worker diagnostic sampling. Track one failing target so a
 /// successful request for a different device cannot falsely report recovery.
 #[derive(Default)]
 pub(crate) struct ProbeFailures {
-    target: Option<Ipv6Addr>,
+    target: Option<IpAddr>,
     last_warning: Option<Instant>,
 }
 impl ProbeFailures {
     fn notice(
         &mut self,
-        addr: Ipv6Addr,
+        addr: IpAddr,
         result: &Result<bool, String>,
         now: Instant,
     ) -> Option<bool> {
@@ -221,18 +230,18 @@ impl ProbeFailures {
         }
         None
     }
-    pub(crate) fn report(&mut self, addr: Ipv6Addr, result: &Result<bool, String>) {
+    pub(crate) fn report(&mut self, addr: IpAddr, result: &Result<bool, String>) {
         match self.notice(addr, result, Instant::now()) {
             Some(false) => {
                 if let Err(error) = result {
                     log::warn!(
-                        "IPv6 neighbour probe request failed for {addr}: {error}; \
+                        "neighbour probe request failed for {addr}: {error}; \
                          further warnings limited to once per minute"
                     );
                 }
             }
             Some(true) => log::info!(
-                "IPv6 neighbour probe requests accepted again for {addr} \
+                "neighbour probe requests accepted again for {addr} \
                  (awaiting kernel reachability confirmation)"
             ),
             None => {}
@@ -243,10 +252,10 @@ impl ProbeFailures {
 /// Request NUD probing using a learned MAC and recent kernel state.
 /// An ACK is not reachability confirmation. Active probes and static entries
 /// are left alone; only kernel REACHABLE observations may confirm a candidate.
-pub(crate) async fn probe_known_ipv6(
+pub(crate) async fn probe_known_neighbour(
     handle: &Handle,
     ifindex: u32,
-    addr: Ipv6Addr,
+    addr: IpAddr,
     mac: &str,
     state: Option<NeighbourState>,
 ) -> Result<bool, String> {
@@ -254,12 +263,12 @@ pub(crate) async fn probe_known_ipv6(
         return Err("ifindex 0".to_owned());
     }
     let lla = known_unicast_mac(mac)?;
-    if !needs_ipv6_probe(state) {
+    if !needs_probe(state) {
         return Ok(false);
     }
     let request = handle
         .neighbours()
-        .add(ifindex, std::net::IpAddr::V6(addr))
+        .add(ifindex, addr)
         .state(NeighbourState::Probe)
         .link_layer_address(&lla)
         .replace()
@@ -269,6 +278,29 @@ pub(crate) async fn probe_known_ipv6(
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err("neighbour probe request timed out".to_owned()),
     }
+}
+
+/// Probe `addr` through the kernel NUD state machine after consulting the
+/// cached kernel state and rejecting a stale MAC that no longer owns the IP.
+pub(crate) async fn probe_known_from_cache(
+    handle: &Handle,
+    observer: &Observer,
+    ifindex: u32,
+    addr: IpAddr,
+    mac: &str,
+) -> Result<bool, String> {
+    let lla = known_unicast_mac(mac)?;
+    let observed = observer
+        .lookup(ifindex, addr)
+        .map_err(|()| "neighbour observer not synchronized".to_owned())?;
+    let kernel_mac = observed
+        .as_ref()
+        .and_then(|entry| link_layer_mac(&entry.message));
+    if !owner_matches(&lla, kernel_mac) {
+        return Ok(false);
+    }
+    let state = observed.as_ref().map(|entry| entry.message.header.state);
+    probe_known_neighbour(handle, ifindex, addr, mac, state).await
 }
 
 fn owner_matches(known: &[u8; 6], observed: Option<&[u8]>) -> bool {
@@ -289,7 +321,6 @@ fn advance_due(due: &mut Instant, now: Instant, interval: Duration) {
 /// Returned count is requests accepted/sent, not successful responses.
 #[must_use = "returns the number of probes sent"]
 pub(crate) async fn run_probe_scheduler(
-    prober: &Prober,
     handle: &Handle,
     registered: &mut HashMap<(String, String), RegisteredEntry>,
     probe_interval: u64,
@@ -323,15 +354,12 @@ pub(crate) async fn run_probe_scheduler(
     }
     let mut sent: usize = 0;
     for ((_hostname, ip_str), entry) in due {
-        let result = match ip_str.parse::<Ipv6Addr>() {
-            Ok(addr) => match observer.lookup(entry.ifindex, std::net::IpAddr::V6(addr)) {
+        let result = match ip_str.parse::<IpAddr>() {
+            Ok(addr) => match observer.lookup(entry.ifindex, addr) {
                 Ok(observed) => {
-                    let kernel_mac = observed.as_ref().and_then(|entry| {
-                        entry.message.attributes.iter().find_map(|a| match a {
-                            NeighbourAttribute::LinkLayerAddress(mac) => Some(mac.as_slice()),
-                            _ => None,
-                        })
-                    });
+                    let kernel_mac = observed
+                        .as_ref()
+                        .and_then(|entry| link_layer_mac(&entry.message));
                     match known_unicast_mac(&entry.mac) {
                         Ok(mac) if !owner_matches(&mac, kernel_mac) => Ok(false),
                         Err(error) => Err(error),
@@ -342,9 +370,14 @@ pub(crate) async fn run_probe_scheduler(
                             {
                                 entry.last_confirmed = observed.observed_at;
                             }
-                            let result =
-                                probe_known_ipv6(handle, entry.ifindex, addr, &entry.mac, state)
-                                    .await;
+                            let result = probe_known_neighbour(
+                                handle,
+                                entry.ifindex,
+                                addr,
+                                &entry.mac,
+                                state,
+                            )
+                            .await;
                             failures.report(addr, &result);
                             result
                         }
@@ -352,13 +385,7 @@ pub(crate) async fn run_probe_scheduler(
                 }
                 Err(()) => Err("neighbour observer not synchronized".to_owned()),
             },
-            Err(_) => match ip_str.parse::<Ipv4Addr>() {
-                Ok(addr) => prober
-                    .send_icmpv4_echo(addr, entry.ifindex)
-                    .map(|_| true)
-                    .map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
-            },
+            Err(error) => Err(error.to_string()),
         };
         let completed_at = Instant::now();
         match result {
@@ -386,8 +413,8 @@ mod tests {
     #[test]
     fn probe_failure_logs_are_bounded_and_recovery_requires_same_target_ack() {
         let mut log = ProbeFailures::default();
-        let a: Ipv6Addr = "2001:db8::1".parse().unwrap();
-        let b: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let a: IpAddr = "2001:db8::1".parse().unwrap();
+        let b: IpAddr = "2001:db8::2".parse().unwrap();
         let now = Instant::now();
         assert_eq!(log.notice(a, &Err("denied".into()), now), Some(false));
         for n in 1..60 {
@@ -403,6 +430,27 @@ mod tests {
         assert_eq!(log.notice(a, &Ok(true), now), None); // no unreported recovery spam
         assert_eq!(
             log.notice(b, &Err("denied".into()), now + Duration::from_secs(60)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn probe_failure_limiting_covers_both_address_families() {
+        let mut log = ProbeFailures::default();
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let now = Instant::now();
+        assert_eq!(log.notice(v4, &Err("denied".into()), now), Some(false));
+        assert_eq!(
+            log.notice(v6, &Err("denied".into()), now + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            log.notice(v4, &Ok(true), now + Duration::from_secs(2)),
+            Some(true)
+        );
+        assert_eq!(
+            log.notice(v6, &Err("denied".into()), now + Duration::from_secs(60)),
             Some(false)
         );
     }
@@ -425,19 +473,19 @@ mod tests {
         assert_eq!(&packet[2..4], &[0xe5, 0xca]);
     }
     #[test]
-    fn ipv6_probes_recover_missing_or_failed_entries() {
-        assert!(needs_ipv6_probe(None));
+    fn probes_recover_missing_or_failed_entries() {
+        assert!(needs_probe(None));
         for state in [
             NeighbourState::None,
             NeighbourState::Incomplete,
             NeighbourState::Stale,
             NeighbourState::Failed,
         ] {
-            assert!(needs_ipv6_probe(Some(state)));
+            assert!(needs_probe(Some(state)));
         }
     }
     #[test]
-    fn ipv6_probes_preserve_health_active_probes_and_admin_state() {
+    fn probes_preserve_health_active_probes_and_admin_state() {
         for state in [
             NeighbourState::Reachable,
             NeighbourState::Delay,
@@ -445,7 +493,7 @@ mod tests {
             NeighbourState::Permanent,
             NeighbourState::Noarp,
         ] {
-            assert!(!needs_ipv6_probe(Some(state)));
+            assert!(!needs_probe(Some(state)));
         }
     }
     #[test]
@@ -460,6 +508,15 @@ mod tests {
         ] {
             assert!(known_unicast_mac(mac).is_err(), "{mac}");
         }
+    }
+    #[test]
+    fn link_layer_address_is_extracted_from_neighbour_message() {
+        let mut message = NeighbourMessage::default();
+        assert_eq!(link_layer_mac(&message), None);
+        message
+            .attributes
+            .push(NeighbourAttribute::LinkLayerAddress(vec![2, 0, 0, 0, 0, 1]));
+        assert_eq!(link_layer_mac(&message), Some(&[2u8, 0, 0, 0, 0, 1][..]));
     }
     #[test]
     fn learned_owner_change_blocks_stale_mac_reinstallation() {
