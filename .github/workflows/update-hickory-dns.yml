@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-slim
     steps:
       - name: Checkout this repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Get latest commit from hickory-dns
         id: latest-commit
@@ -64,7 +64,7 @@ jobs:
           sed -i '/^define Package\/hickory-dns\/install/a\\techo "$(HICKORY_COMMIT)" > $(1)/etc/hickory-dns/commit' hickory-dns/Makefile
 
       - name: Commit and push changes
-        uses: stefanzweifel/git-auto-commit-action@v5
+        uses: stefanzweifel/git-auto-commit-action@v7
         with:
           commit_message: "chore: update hickory-dns to ${{ env.PKG_VERSION }} (${{ env.LATEST_COMMIT }})"
           file_pattern: hickory-dns/Makefile ipv6-neigh/Cargo.toml ipv6-neigh/Cargo.lock

@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -31,7 +31,7 @@ jobs:
           ls -lh ipv6-neigh/target/aarch64-unknown-linux-musl/release/ipv6-neigh
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ipv6-neigh-aarch64
           path: ipv6-neigh/target/aarch64-unknown-linux-musl/release/ipv6-neigh
