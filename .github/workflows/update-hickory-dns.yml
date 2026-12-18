@@ -49,8 +49,13 @@ jobs:
       - name: Update ipv6-neigh hickory-proto dependency
         run: |
           sed -i "s|rev = \"[a-f0-9]*\"|rev = \"${LATEST_COMMIT}\"|" ipv6-neigh/Cargo.toml
-          # Regenerate Cargo.lock with the new dependency
-          cd ipv6-neigh && cargo update -p hickory-proto 2>/dev/null || true
+          # Regenerate Cargo.lock with the new dependency.
+          # A targeted `cargo update -p hickory-proto` re-resolves the new
+          # revision's dependency subtree and can flip a transitive edge to an
+          # older compatible version (syn 3.0.10 <-> 2.0.119 for
+          # data-encoding-macro-internal). Update the whole lockfile so every
+          # dependency settles on the highest compatible version instead.
+          cd ipv6-neigh && cargo update
 
       - name: Ensure install step writes commit file
         run: |
