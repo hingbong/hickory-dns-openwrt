@@ -31,6 +31,16 @@ pub(crate) struct Observed {
     pub message: NeighbourMessage,
     pub observed_at: Instant,
 }
+/// One neighbour change handed to a subscriber.
+pub(crate) enum NeighbourEvent {
+    /// The neighbour is present. The shared observation is handed out as-is,
+    /// so no netlink message is copied per event.
+    New(Arc<Observed>),
+    /// The neighbour was removed. The last known message is copied with its
+    /// state forced to FAILED, so IP-based cleanup still works when the
+    /// deletion omitted the link-layer address.
+    Del(NeighbourMessage),
+}
 #[derive(Clone, Debug)]
 enum Change {
     Neighbour(Arc<Observed>),
@@ -484,9 +494,7 @@ impl Subscription {
     /// # Errors
     ///
     /// Returns an error if the observer subscription is closed.
-    pub(crate) async fn next(
-        &mut self,
-    ) -> Result<(RouteNetlinkMessage, Instant, bool, bool), String> {
+    pub(crate) async fn next(&mut self) -> Result<(NeighbourEvent, Instant, bool, bool), String> {
         loop {
             if let Some(event) = self.pending.pop_front() {
                 match self.observer.lookup(event.key.0, event.key.1) {
@@ -495,12 +503,9 @@ impl Subscription {
                             .delivered
                             .insert(event.key, Arc::clone(&observed))
                             .is_none();
-                        return Ok((
-                            RouteNetlinkMessage::NewNeighbour(observed.message.clone()),
-                            observed.observed_at,
-                            event.event_at == Some(observed.observed_at),
-                            first_seen,
-                        ));
+                        let observed_at = observed.observed_at;
+                        let live = event.event_at == Some(observed_at);
+                        return Ok((NeighbourEvent::New(observed), observed_at, live, first_seen));
                     }
                     Ok(None) => {
                         self.delivered.remove(&event.key);
@@ -508,7 +513,7 @@ impl Subscription {
                         // A deletion may omit lladdr; preserve IP-based DNS cleanup.
                         removed.header.state = NeighbourState::Failed;
                         return Ok((
-                            RouteNetlinkMessage::DelNeighbour(removed),
+                            NeighbourEvent::Del(removed),
                             Instant::now(),
                             event.event_at.is_some(),
                             false,
@@ -710,7 +715,35 @@ mod tests {
         );
         observer.commit(HashMap::new(), now).unwrap();
         let (event, _, _, _) = sub.next().await.unwrap();
-        assert!(matches!(event, RouteNetlinkMessage::DelNeighbour(_)));
+        assert!(matches!(event, NeighbourEvent::Del(_)));
+    }
+
+    #[tokio::test]
+    async fn present_events_share_the_cached_observation_and_deletions_force_failed() {
+        let observer = Observer::new();
+        let now = Instant::now();
+        ready(&observer, message(1, NeighbourState::Reachable), now);
+        let mut sub = observer.subscribe();
+        let (event, at, live, first) = sub.next().await.unwrap();
+        let NeighbourEvent::New(observed) = event else {
+            panic!("expected a present neighbour event");
+        };
+        let cached_key = key(&observed.message).expect("observation carries a destination");
+        let cached = observer
+            .lookup(cached_key.0, cached_key.1)
+            .unwrap()
+            .expect("observation is still cached");
+        // The event must hand out the cached handle, not a copy of the message.
+        assert!(Arc::ptr_eq(&observed, &cached));
+        assert_eq!(at, now);
+        assert!(!live && first);
+
+        observer.commit(HashMap::new(), now).unwrap();
+        let (event, _, _, _) = sub.next().await.unwrap();
+        let NeighbourEvent::Del(removed) = event else {
+            panic!("expected a removed neighbour event");
+        };
+        assert_eq!(removed.header.state, NeighbourState::Failed);
     }
 
     #[test]
@@ -940,8 +973,8 @@ mod tests {
         let (latest, _, _, _) = subscriber.next().await.unwrap();
         assert!(matches!(
             latest,
-            RouteNetlinkMessage::NewNeighbour(msg)
-                if msg.header.state == NeighbourState::Reachable
+            NeighbourEvent::New(observed)
+                if observed.message.header.state == NeighbourState::Reachable
         ));
     }
     #[tokio::test]
@@ -959,8 +992,8 @@ mod tests {
         let (latest, _, _, _) = subscriber.next().await.unwrap();
         assert!(matches!(
             latest,
-            RouteNetlinkMessage::NewNeighbour(msg)
-                if msg.header.state == NeighbourState::Reachable
+            NeighbourEvent::New(observed)
+                if observed.message.header.state == NeighbourState::Reachable
         ));
     }
     #[tokio::test]
@@ -972,7 +1005,7 @@ mod tests {
         let _ = subscriber.next().await.unwrap();
         observer.commit(HashMap::new(), now).unwrap();
         let (latest, _, _, _) = subscriber.next().await.unwrap();
-        assert!(matches!(latest, RouteNetlinkMessage::DelNeighbour(_)));
+        assert!(matches!(latest, NeighbourEvent::Del(_)));
     }
     #[test]
     fn map_snapshot_borrows_cache_and_lookup_shares_value() {

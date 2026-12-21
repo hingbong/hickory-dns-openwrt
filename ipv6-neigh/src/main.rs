@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use log::{debug, info, trace, warn};
-use netlink_packet_route::RouteNetlinkMessage;
 use netlink_packet_route::neighbour::NeighbourMessage;
 use netlink_packet_route::neighbour::{NeighbourAddress, NeighbourAttribute, NeighbourState};
 use netlink_packet_route::route::RouteType;
@@ -16,7 +15,7 @@ use clap::Parser;
 use hickory_proto::rr::Name;
 use hickory_proto::rr::TSigner;
 use hickory_proto::rr::rdata::tsig::TsigAlgorithm;
-use observer::Observer;
+use observer::{NeighbourEvent, Observer};
 
 mod db;
 mod filter;
@@ -592,16 +591,16 @@ fn parse_neighbour_message(neigh: &NeighbourMessage, private_subnet_v4: bool) ->
     let kind = neigh.header.kind;
     let ifindex = neigh.header.ifindex;
 
-    let mac_bytes = neigh.attributes.iter().find_map(|attr| match attr {
-        NeighbourAttribute::LinkLayerAddress(mac) => Some(mac.to_owned()),
+    let mac_str = neigh.attributes.iter().find_map(|attr| match attr {
+        NeighbourAttribute::LinkLayerAddress(mac) => Some(format_mac(mac)),
         _ => None,
     });
 
     // FAILED events may arrive without a hardware address (e.g. when ARP/NDP never
     // succeeded, or the kernel cleared the lladdr on failure). Allow them through
     // with an empty MAC so the FAILED handler can fall back to IP-based lookup.
-    let mac_str = match mac_bytes {
-        Some(m) => format_mac(&m),
+    let mac_str = match mac_str {
+        Some(mac) => mac,
         None if matches!(state, NeighbourState::Failed) => String::new(),
         None => return None,
     };
@@ -919,12 +918,12 @@ async fn main() -> anyhow::Result<()> {
                 return Err(anyhow::anyhow!("GUA/ULA keepalive task stopped: {result:?}"));
             }
             event = neighbour_events.next() => {
-                let (msg, observed_at, _, first_seen) = event.map_err(anyhow::Error::msg)?;
+                let (event, observed_at, _, first_seen) = event.map_err(anyhow::Error::msg)?;
                 {
-                    match msg {
-                        RouteNetlinkMessage::NewNeighbour(new_neigh) => {
+                    match event {
+                        NeighbourEvent::New(observed) => {
                             let Some(mut neigh) =
-                                parse_neighbour_message(&new_neigh, private_subnet_v4)
+                                parse_neighbour_message(&observed.message, private_subnet_v4)
                             else {
                                 continue;
                             };
@@ -1025,7 +1024,9 @@ async fn main() -> anyhow::Result<()> {
                                         // timestamp.
                                         entry.last_confirmed = neigh.observed_at;
                                         entry.ifindex = neigh.ifindex;
-                                        entry.mac = neigh.mac.clone();
+                                        if entry.mac != neigh.mac {
+                                            entry.mac.clone_from(&neigh.mac);
+                                        }
                                         owner_registered = true;
                                     } else {
                                         trace!("New neighbour: {:?}", neigh);
@@ -1087,10 +1088,12 @@ async fn main() -> anyhow::Result<()> {
                                 && let Some(entry) = registered.get_mut(hostname, &ip_str)
                             {
                                 entry.ifindex = neigh.ifindex;
-                                entry.mac = neigh.mac.clone();
+                                if entry.mac != neigh.mac {
+                                    entry.mac.clone_from(&neigh.mac);
+                                }
                             }
                         }
-                        RouteNetlinkMessage::DelNeighbour(del_neigh) => {
+                        NeighbourEvent::Del(del_neigh) => {
                             let Some(neigh) =
                                 parse_neighbour_message(&del_neigh, private_subnet_v4)
                             else {
@@ -1116,7 +1119,6 @@ async fn main() -> anyhow::Result<()> {
                                 registered.insert(key, entry);
                             }
                         }
-                        _ => {}
                     }
                 }
             }
@@ -1221,7 +1223,9 @@ async fn main() -> anyhow::Result<()> {
                             // Already registered — only update reachability timestamp.
                             entry.last_confirmed = neigh.observed_at;
                             entry.ifindex = neigh.ifindex;
-                            entry.mac = neigh.mac.clone();
+                            if entry.mac != neigh.mac {
+                                entry.mac.clone_from(&neigh.mac);
+                            }
                             owner_registered = true;
                         } else if !admits_new_record(
                             neigh,
@@ -1331,7 +1335,14 @@ async fn main() -> anyhow::Result<()> {
                             let old_count = leases.len();
                             let new_count = new_leases.len();
                             for (mac, hostname) in &new_leases {
-                                leases.insert(mac.clone(), hostname.clone());
+                                // Reuse the existing hostname buffer when the MAC
+                                // is already known; only new MACs allocate a value.
+                                match leases.get_mut(mac) {
+                                    Some(existing) => existing.clone_from(hostname),
+                                    None => {
+                                        leases.insert(mac.clone(), hostname.clone());
+                                    }
+                                }
                             }
                             // Remove MACs absent from ubus unless their hostname
                             // is still referenced and not reused by a refreshed
@@ -1402,6 +1413,36 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn neighbour_message(state: NeighbourState, lladdr: Option<&[u8]>) -> NeighbourMessage {
+        let mut msg = NeighbourMessage::default();
+        msg.header.ifindex = 3;
+        msg.header.state = state;
+        msg.attributes
+            .push(NeighbourAttribute::Destination(NeighbourAddress::Inet6(
+                "2001:db8::1".parse().unwrap(),
+            )));
+        if let Some(mac) = lladdr {
+            msg.attributes
+                .push(NeighbourAttribute::LinkLayerAddress(mac.to_vec()));
+        }
+        msg
+    }
+
+    #[test]
+    fn parse_neighbour_message_formats_lladdr_and_allows_failed_without_one() {
+        let with_mac = neighbour_message(NeighbourState::Reachable, Some(&[2, 0, 0, 0, 0, 1]));
+        let neigh =
+            parse_neighbour_message(&with_mac, false).expect("reachable neighbour with lladdr");
+        assert_eq!(neigh.mac, "02:00:00:00:00:01");
+
+        let without_mac = neighbour_message(NeighbourState::Reachable, None);
+        assert!(parse_neighbour_message(&without_mac, false).is_none());
+
+        let failed = neighbour_message(NeighbourState::Failed, None);
+        let neigh = parse_neighbour_message(&failed, false).expect("FAILED may omit lladdr");
+        assert!(neigh.mac.is_empty());
+    }
 
     #[test]
     fn coalesced_new_owner_displaces_only_the_previous_dns_name() {

@@ -1,14 +1,13 @@
 //! GUA/ULA neighbour maintenance independent of DNS publication and DHCP names.
 use crate::filter::{if_ipv6_in_private_subnet, ipv6_in_prefix, is_gua_ipv6};
 use crate::iface::is_addr_deprecated;
-use crate::observer::{CALIBRATION_INTERVAL, Observer};
+use crate::observer::{CALIBRATION_INTERVAL, NeighbourEvent, Observer};
 use crate::probe::{ProbeFailures, probe_known_neighbour};
 use crate::types::{
     LanPrefix, format_mac, parse_mac, should_track_neighbour, stable_jitter_offset,
 };
 use futures::TryStreamExt;
 use log::{debug, warn};
-use netlink_packet_route::RouteNetlinkMessage;
 use netlink_packet_route::address::AddressAttribute;
 use netlink_packet_route::neighbour::{
     NeighbourAddress, NeighbourAttribute, NeighbourMessage, NeighbourState,
@@ -610,12 +609,13 @@ async fn connected(
                 current_scope = Some(updated);
             }
             event = events.next() => {
-                let (message, observed_at, live_event, _) = event?;
+                let (event, observed_at, live_event, _) = event?;
                 let Some(scope) = current_scope.as_ref() else { continue; };
                 let mut candidates = managed.lock();
-                match message {
-                    RouteNetlinkMessage::NewNeighbour(message) => {
-                        if let Some((addr, mac)) = observation(&message, scope) {
+                match event {
+                    NeighbourEvent::New(observed) => {
+                        let message = &observed.message;
+                        if let Some((addr, mac)) = observation(message, scope) {
                             candidates.observe(
                                 addr,
                                 &mac,
@@ -628,12 +628,11 @@ async fn connected(
                             }
                         }
                     }
-                    RouteNetlinkMessage::DelNeighbour(message) => {
+                    NeighbourEvent::Del(message) => {
                         if let Some((addr, mac)) = observation(&message, scope) {
                             candidates.missing(addr, &mac);
                         }
                     }
-                    _ => {}
                 }
             }
             _ = tick.tick() => {
