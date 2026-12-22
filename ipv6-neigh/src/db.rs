@@ -36,6 +36,11 @@ fn check_response(response: &Message) -> Result<(), Box<dyn std::error::Error>> 
     }
 }
 
+/// Whether a DNS server address is local, including IPv4-mapped IPv6.
+fn is_loopback(addr: IpAddr) -> bool {
+    addr.to_canonical().is_loopback()
+}
+
 /// Reject response metadata that does not match the request before trusting its
 /// response code.
 fn validate_response_header(
@@ -279,7 +284,7 @@ impl DnsUpdater {
     /// wire-decoded (FQDN) records regardless of how the CLI spelled it.
     pub fn new(server_addr: SocketAddr, mut zone: Name, signer: TSigner) -> Self {
         zone.set_fqdn(true);
-        let (tcp_timeout, axfr_timeout) = if server_addr.ip().is_loopback() {
+        let (tcp_timeout, axfr_timeout) = if is_loopback(server_addr.ip()) {
             (LOOPBACK_TCP_TIMEOUT, LOOPBACK_AXFR_TIMEOUT)
         } else {
             (TCP_TIMEOUT, AXFR_TIMEOUT)
@@ -773,7 +778,7 @@ mod tests {
         let remote = DnsUpdater::new("192.0.2.1:53".parse().unwrap(), test_zone(), test_signer());
         assert_eq!(remote.tcp_timeout, TCP_TIMEOUT);
         assert_eq!(remote.axfr_timeout, AXFR_TIMEOUT);
-        for addr in ["127.0.0.1:53", "[::1]:53"] {
+        for addr in ["127.0.0.1:53", "[::1]:53", "[::ffff:127.0.0.1]:53"] {
             let local = DnsUpdater::new(addr.parse().unwrap(), test_zone(), test_signer());
             assert_eq!(local.tcp_timeout, LOOPBACK_TCP_TIMEOUT, "{addr}");
             assert_eq!(local.axfr_timeout, LOOPBACK_AXFR_TIMEOUT, "{addr}");

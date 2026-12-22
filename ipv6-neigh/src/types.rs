@@ -105,7 +105,7 @@ impl ObservedMac {
 impl fmt::Display for ObservedMac {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Empty => Ok(()),
+            Self::Empty => f.write_str("empty"),
             Self::Invalid => f.write_str("invalid"),
             Self::Bytes(bytes) => {
                 for (index, byte) in bytes.iter().enumerate() {
@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn observed_mac_formats_canonical_hex_and_tracks_empty_invalid() {
-        assert_eq!(ObservedMac::Empty.to_string(), "");
+        assert_eq!(ObservedMac::Empty.to_string(), "empty");
         assert_eq!(ObservedMac::Invalid.to_string(), "invalid");
         let mac = ObservedMac::Bytes([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
         assert_eq!(mac.to_string(), "aa:bb:cc:dd:ee:ff");

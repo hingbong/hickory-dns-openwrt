@@ -288,18 +288,20 @@ fn merge_ipv6_leases(leases: &mut Leases, v6leases: &Value) {
                 })
             });
 
-            let hostname = lease["hostname"]
-                .as_str()
-                .map(sanitize_hostname)
-                .filter(|hostname| !hostname.is_empty());
+            let hostname = if leases.hostnames.contains_key(&mac) {
+                None
+            } else {
+                lease["hostname"]
+                    .as_str()
+                    .map(sanitize_hostname)
+                    .filter(|hostname| !hostname.is_empty())
+            };
             // IPv4 mappings take precedence; `or_insert` keeps the first
             // eligible ULA and hostname observed for duplicate leases.
             if let Some(addr) = ula {
                 leases.preferred_v6.entry(mac).or_insert(addr);
             }
-            if let Some(hostname) = hostname
-                && !leases.hostnames.contains_key(&mac)
-            {
+            if let Some(hostname) = hostname {
                 leases.hostnames.insert(mac, hostname);
             }
         }
