@@ -13,15 +13,15 @@ use crate::observer::Observer;
 use crate::probe::{
     ProbeFailures, Prober, known_unicast_mac_bytes, link_layer_mac, probe_known_neighbour,
 };
-use crate::types::{DEFAULT_TTL, HostIpMap, LanPrefix, Neigh, RegisteredEntry};
+use crate::types::{DEFAULT_TTL, HostIpMap, LanPrefix, Neigh, RegisteredEntry, format_mac};
 
 pub(crate) async fn process_new_neigh(
     neigh: &Neigh,
     updater: &DnsUpdater,
-    leases: &HashMap<String, String>,
+    leases: &HashMap<[u8; 6], String>,
     private_subnet_v6: bool,
 ) -> bool {
-    let Some(hostname) = leases.get(&neigh.mac) else {
+    let Some(hostname) = neigh.mac.bytes().and_then(|mac| leases.get(&mac)) else {
         trace!("no lease for mac {}, skipping DNS update", neigh.mac);
         return false;
     };
@@ -85,7 +85,11 @@ pub(crate) async fn do_delete_dns(hostname: &str, ip: IpAddr, updater: &DnsUpdat
 /// The ULA quota is per device (MAC), not per hostname: several clients can
 /// share a sanitized DHCP name without competing for the same limit.
 #[must_use = "predicate result is discarded"]
-pub(crate) fn ula_at_limit(registered: &HostIpMap<RegisteredEntry>, mac: &str, max: usize) -> bool {
+pub(crate) fn ula_at_limit(
+    registered: &HostIpMap<RegisteredEntry>,
+    mac: [u8; 6],
+    max: usize,
+) -> bool {
     max > 0
         && registered
             .iter()
@@ -105,12 +109,12 @@ pub(crate) fn ula_at_limit(registered: &HostIpMap<RegisteredEntry>, mac: &str, m
 /// that address is not already among the host's registered ULA entries.
 #[must_use = "predicate result is discarded"]
 pub(crate) fn prefers_new_ula(
-    mac: &str,
+    mac: [u8; 6],
     new_addr: Ipv6Addr,
     registered: &HostIpMap<RegisteredEntry>,
-    preferred_v6: &HashMap<String, Ipv6Addr>,
+    preferred_v6: &HashMap<[u8; 6], Ipv6Addr>,
 ) -> bool {
-    let Some(preferred) = preferred_v6.get(mac).copied() else {
+    let Some(preferred) = preferred_v6.get(&mac).copied() else {
         return false;
     };
     if preferred != new_addr {
@@ -128,7 +132,7 @@ pub(crate) fn prefers_new_ula(
 /// would discard.
 fn renamed_keys(
     registered: &HostIpMap<RegisteredEntry>,
-    leases: &HashMap<String, String>,
+    leases: &HashMap<[u8; 6], String>,
 ) -> Vec<((String, String), String)> {
     registered
         .iter()
@@ -171,7 +175,7 @@ pub(crate) async fn delete_owned_record(hostname: &str, ip: IpAddr, updater: &Dn
 /// on the next reconcile.
 pub(crate) async fn prune_renamed(
     registered: &mut HostIpMap<RegisteredEntry>,
-    leases: &HashMap<String, String>,
+    leases: &HashMap<[u8; 6], String>,
     updater: &DnsUpdater,
 ) {
     for (old_key, new_hostname) in renamed_keys(registered, leases) {
@@ -196,7 +200,7 @@ pub(crate) async fn prune_renamed(
 /// (the just-registered key) is never selected even when it is the oldest.
 fn ula_prune_keys(
     registered: &HostIpMap<RegisteredEntry>,
-    mac: &str,
+    mac: [u8; 6],
     max: usize,
     protected: Option<(&str, &str)>,
 ) -> Vec<(String, String)> {
@@ -233,7 +237,7 @@ fn ula_prune_keys(
 /// `do_delete_dns`; a failed delete is reinserted into `registered` so a
 /// transient DNS failure leaves only a temporary excess, never a gap.
 pub(crate) async fn prune_ula_for_host(
-    mac: &str,
+    mac: [u8; 6],
     max: usize,
     protected: (&str, &str),
     registered: &mut HostIpMap<RegisteredEntry>,
@@ -249,7 +253,9 @@ pub(crate) async fn prune_ula_for_host(
         if do_delete_dns(&key.0, IpAddr::V6(addr), updater).await {
             info!(
                 "ULA pruning: removed oldest {} -> {} for mac {}",
-                key.0, key.1, mac
+                key.0,
+                key.1,
+                format_mac(&mac)
             );
         } else {
             // DNS delete failed — reinsert so we don't leak an orphan.
@@ -308,7 +314,7 @@ async fn probe_orphan(
 pub(crate) async fn reconcile_dns(
     updater: &DnsUpdater,
     registered: &mut HostIpMap<RegisteredEntry>,
-    leases: &HashMap<String, String>,
+    leases: &HashMap<[u8; 6], String>,
     active_prefixes: &[LanPrefix],
     private_subnet_v4: bool,
     private_subnet_v6: bool,
@@ -560,9 +566,13 @@ fn contains_dns_key(dns_keys: &[(String, String)], hostname: &str, ip_str: &str)
 mod tests {
     use super::*;
 
+    fn test_mac(value: &str) -> [u8; 6] {
+        crate::types::parse_mac(value).expect("valid test MAC")
+    }
+
     fn entry(mac: &str) -> RegisteredEntry {
         RegisteredEntry {
-            mac: mac.to_owned(),
+            mac: test_mac(mac),
             last_confirmed: Instant::now(),
             next_probe_due: Instant::now(),
             ifindex: 1,
@@ -571,7 +581,7 @@ mod tests {
 
     fn entry_at(mac: &str, last_confirmed: Instant) -> RegisteredEntry {
         RegisteredEntry {
-            mac: mac.to_owned(),
+            mac: test_mac(mac),
             last_confirmed,
             next_probe_due: last_confirmed,
             ifindex: 1,
@@ -595,8 +605,8 @@ mod tests {
         );
 
         let mut leases = HashMap::new();
-        leases.insert("aa:aa:aa:aa:aa:aa".to_string(), "new".to_string());
-        leases.insert("bb:bb:bb:bb:bb:bb".to_string(), "same".to_string());
+        leases.insert(test_mac("aa:aa:aa:aa:aa:aa"), "new".to_string());
+        leases.insert(test_mac("bb:bb:bb:bb:bb:bb"), "same".to_string());
 
         // The renamed-to hostname is not registered yet, so no key is returned.
         assert!(renamed_keys(&registered, &leases).is_empty());
@@ -616,23 +626,23 @@ mod tests {
         let preferred_addr: Ipv6Addr = "fd12:3456:789a::ff3".parse().unwrap();
         let other_addr: Ipv6Addr = "fd12:3456:789a::1234".parse().unwrap();
         let mut preferred = HashMap::new();
-        preferred.insert("aa:aa:aa:aa:aa:aa".to_string(), preferred_addr);
+        preferred.insert(test_mac("aa:aa:aa:aa:aa:aa"), preferred_addr);
 
         let empty = HostIpMap::new();
         assert!(prefers_new_ula(
-            "aa:aa:aa:aa:aa:aa",
+            test_mac("aa:aa:aa:aa:aa:aa"),
             preferred_addr,
             &empty,
             &preferred
         ));
         assert!(!prefers_new_ula(
-            "aa:aa:aa:aa:aa:aa",
+            test_mac("aa:aa:aa:aa:aa:aa"),
             other_addr,
             &empty,
             &preferred
         ));
         assert!(!prefers_new_ula(
-            "bb:bb:bb:bb:bb:bb",
+            test_mac("bb:bb:bb:bb:bb:bb"),
             preferred_addr,
             &empty,
             &preferred
@@ -644,7 +654,7 @@ mod tests {
             entry("aa:aa:aa:aa:aa:aa"),
         );
         assert!(!prefers_new_ula(
-            "aa:aa:aa:aa:aa:aa",
+            test_mac("aa:aa:aa:aa:aa:aa"),
             preferred_addr,
             &registered,
             &preferred
@@ -667,12 +677,12 @@ mod tests {
             entry("bb:bb:bb:bb:bb:bb"),
         );
 
-        assert!(ula_at_limit(&registered, "aa:aa:aa:aa:aa:aa", 1));
-        assert!(!ula_at_limit(&registered, "aa:aa:aa:aa:aa:aa", 2));
-        assert!(ula_at_limit(&registered, "bb:bb:bb:bb:bb:bb", 1));
-        assert!(!ula_at_limit(&registered, "bb:bb:bb:bb:bb:bb", 2));
-        assert!(!ula_at_limit(&registered, "cc:cc:cc:cc:cc:cc", 1));
-        assert!(!ula_at_limit(&registered, "aa:aa:aa:aa:aa:aa", 0));
+        assert!(ula_at_limit(&registered, test_mac("aa:aa:aa:aa:aa:aa"), 1));
+        assert!(!ula_at_limit(&registered, test_mac("aa:aa:aa:aa:aa:aa"), 2));
+        assert!(ula_at_limit(&registered, test_mac("bb:bb:bb:bb:bb:bb"), 1));
+        assert!(!ula_at_limit(&registered, test_mac("bb:bb:bb:bb:bb:bb"), 2));
+        assert!(!ula_at_limit(&registered, test_mac("cc:cc:cc:cc:cc:cc"), 1));
+        assert!(!ula_at_limit(&registered, test_mac("aa:aa:aa:aa:aa:aa"), 0));
     }
 
     #[test]
@@ -694,7 +704,7 @@ mod tests {
         assert_eq!(
             ula_prune_keys(
                 &registered,
-                mac,
+                test_mac(mac),
                 2,
                 Some((protected.0.as_str(), protected.1.as_str()))
             ),
@@ -717,7 +727,7 @@ mod tests {
         assert!(
             ula_prune_keys(
                 &registered,
-                mac,
+                test_mac(mac),
                 2,
                 Some((protected.0.as_str(), protected.1.as_str()))
             )
@@ -755,7 +765,7 @@ mod tests {
 
         // Three ULA records for this MAC, max 1 -> excess 2, oldest first.
         assert_eq!(
-            ula_prune_keys(&registered, mac, 1, None),
+            ula_prune_keys(&registered, test_mac(mac), 1, None),
             vec![
                 ("old".to_string(), "fd12:3456:789a::1".to_string()),
                 ("mid".to_string(), "fd12:3456:789a::2".to_string()),
@@ -790,7 +800,7 @@ mod tests {
             ("old".to_string(), "10.0.0.5".to_string()),
             entry("aa:aa:aa:aa:aa:aa"),
         );
-        let leases = HashMap::from([("aa:aa:aa:aa:aa:aa".to_string(), "new".to_string())]);
+        let leases = HashMap::from([(test_mac("aa:aa:aa:aa:aa:aa"), "new".to_string())]);
         let signer = TSigner::new(
             b"test-update-key".to_vec(),
             TsigAlgorithm::HmacSha256,

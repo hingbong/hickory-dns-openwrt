@@ -3,7 +3,7 @@ use crate::filter::{if_ipv6_in_private_subnet, ipv6_in_prefix, is_gua_ipv6};
 use crate::iface::is_addr_deprecated;
 use crate::observer::{CALIBRATION_INTERVAL, NeighbourEvent, Observer};
 use crate::probe::{ProbeFailures, probe_known_neighbour};
-use crate::types::{LanPrefix, parse_mac, should_track_neighbour, stable_jitter_offset};
+use crate::types::{LanPrefix, ObservedMac, should_track_neighbour, stable_jitter_offset};
 use futures::TryStreamExt;
 use log::{debug, warn};
 use netlink_packet_route::address::AddressAttribute;
@@ -81,14 +81,11 @@ impl Managed {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn handles(&self, ifindex: u32, addr: Ipv6Addr, mac: &str) -> bool {
+    pub(crate) fn handles(&self, ifindex: u32, addr: Ipv6Addr, mac: [u8; 6]) -> bool {
         let table = self.lock();
         table.active
             && table.ifindex == Some(ifindex)
-            && table
-                .entries
-                .get(&addr)
-                .is_some_and(|e| parse_mac(mac) == Some(e.mac))
+            && table.entries.get(&addr).is_some_and(|e| e.mac == mac)
     }
 
     /// Capture a read-only view of the current candidate and tombstone tables.
@@ -116,76 +113,6 @@ impl Managed {
             tombstones_count: table.tombstones.len(),
         }
     }
-}
-
-/// MAC address carried by a neighbour observation.
-///
-/// `Empty` preserves the legacy "missing or zero-length lladdr" sentinel,
-/// `Bytes` holds a six-byte address (which may still fail unicast validation),
-/// and `Invalid` marks an unusable non-empty length.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ObservedMac {
-    Empty,
-    Bytes([u8; 6]),
-    Invalid,
-}
-
-impl ObservedMac {
-    fn from_raw(raw: &[u8]) -> Self {
-        if raw.is_empty() {
-            Self::Empty
-        } else {
-            match <[u8; 6]>::try_from(raw) {
-                Ok(bytes) => Self::Bytes(bytes),
-                Err(_) => Self::Invalid,
-            }
-        }
-    }
-
-    fn is_empty(self) -> bool {
-        matches!(self, Self::Empty)
-    }
-
-    fn bytes(self) -> Option<[u8; 6]> {
-        match self {
-            Self::Bytes(bytes) => Some(bytes),
-            Self::Empty | Self::Invalid => None,
-        }
-    }
-
-    fn valid_unicast(self) -> Option<[u8; 6]> {
-        let bytes = self.bytes()?;
-        let [first, ..] = bytes;
-        (bytes != [0; 6] && (first & 1) == 0).then_some(bytes)
-    }
-
-    fn matches(self, mac: [u8; 6]) -> bool {
-        self.bytes() == Some(mac)
-    }
-}
-
-#[cfg(test)]
-impl From<&str> for ObservedMac {
-    fn from(mac: &str) -> Self {
-        if mac.is_empty() {
-            Self::Empty
-        } else {
-            parse_mac(mac).map_or(Self::Invalid, Self::Bytes)
-        }
-    }
-}
-
-fn mac_to_stack_str(mac: &[u8; 6]) -> [u8; 17] {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut buf = [0u8; 17];
-    for (index, byte) in mac.iter().enumerate() {
-        if index > 0 {
-            buf[index * 3 - 1] = b':';
-        }
-        buf[index * 3] = HEX[usize::from(byte >> 4)];
-        buf[index * 3 + 1] = HEX[usize::from(byte & 0x0f)];
-    }
-    buf
 }
 
 impl Candidates {
@@ -228,7 +155,8 @@ impl Candidates {
                 retired.pending = false;
             }
         }
-        if mac_valid.is_none() || !should_track_neighbour(state, !mac.is_empty()) {
+        // A valid unicast MAC is always non-empty, so the presence flag is true here.
+        if mac_valid.is_none() || !should_track_neighbour(state, true) {
             if let Some(entry) = self.entries.get_mut(&addr)
                 && (mac.is_empty() || mac_bytes == Some(entry.mac))
             {
@@ -301,8 +229,6 @@ impl Candidates {
             }
         }
         self.tombstones.remove(&key);
-        let mac_buf = mac_to_stack_str(&mac);
-        let mac_str = std::str::from_utf8(&mac_buf).expect("formatted MAC is ASCII");
         self.entries.insert(
             addr,
             Candidate {
@@ -310,8 +236,7 @@ impl Candidates {
                 state: Some(state),
                 first_seen: now,
                 last_confirmed: (state == NeighbourState::Reachable).then_some(now),
-                next_due: now
-                    + stable_jitter_offset(mac_str, &addr.to_string(), config.interval_secs),
+                next_due: now + stable_jitter_offset(mac, addr, config.interval_secs),
                 attempts: 0,
             },
         );
@@ -335,18 +260,16 @@ impl Candidates {
         }
     }
     fn recovery_due(&mut self, now: Instant) -> Option<(Ipv6Addr, [u8; 6])> {
-        let key = self
+        let (key, retired) = self
             .tombstones
-            .iter()
+            .iter_mut()
             .filter(|(_, entry)| entry.pending && entry.next_retry <= now && entry.until > now)
             .min_by(|(key_a, entry_a), (key_b, entry_b)| {
                 (entry_a.next_retry, key_a).cmp(&(entry_b.next_retry, key_b))
-            })
-            .map(|(key, _)| *key)?;
-        let retired = self.tombstones.get_mut(&key)?;
+            })?;
         retired.pending = false;
         retired.next_retry = now + Duration::from_secs(60);
-        Some(key)
+        Some(*key)
     }
 
     fn missing(&mut self, addr: Ipv6Addr, mac: impl Into<ObservedMac>) {
@@ -481,7 +404,7 @@ async fn scope(
     track_ula: bool,
 ) -> Result<Scope, String> {
     time::timeout(NETLINK_TIMEOUT, async {
-        let mut links = handle.link().get().match_name(iface.to_owned()).execute();
+        let mut links = handle.link().get().match_name(iface).execute();
         let link = links
             .try_next()
             .await
@@ -713,8 +636,8 @@ async fn connected(
                             }
                         }
                     }
-                    NeighbourEvent::Del(message) => {
-                        if let Some((addr, mac)) = observation(&message, scope) {
+                    NeighbourEvent::Del(observed) => {
+                        if let Some((addr, mac)) = observation(&observed.message, scope) {
                             candidates.missing(addr, mac);
                         }
                     }
@@ -845,21 +768,6 @@ mod tests {
     const MAC_BYTES: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 
     #[test]
-    fn stack_mac_format_matches_canonical_hex() {
-        let buf = mac_to_stack_str(&MAC_BYTES);
-        let formatted = std::str::from_utf8(&buf).unwrap();
-        assert_eq!(formatted, MAC);
-        assert_eq!(
-            mac_to_stack_str(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
-            *b"aa:bb:cc:dd:ee:ff"
-        );
-        assert_eq!(
-            stable_jitter_offset(formatted, "fd0f::1", 15),
-            stable_jitter_offset(MAC, "fd0f::1", 15)
-        );
-    }
-
-    #[test]
     fn active_nud_cancels_retired_recovery_and_full_confirmed_set_stays_stable() {
         let mut table = Candidates::default();
         let mut config = config();
@@ -962,12 +870,12 @@ mod tests {
             table.observe(addr(1), MAC, NeighbourState::Reachable, now, &cfg);
             table.observe(addr(2), MAC, NeighbourState::Reachable, now, &cfg);
         }
-        assert!(managed.handles(7, addr(1), MAC));
-        assert!(!managed.handles(7, addr(2), MAC));
-        assert!(!managed.handles(8, addr(1), MAC));
+        assert!(managed.handles(7, addr(1), MAC_BYTES));
+        assert!(!managed.handles(7, addr(2), MAC_BYTES));
+        assert!(!managed.handles(8, addr(1), MAC_BYTES));
         scope.prefixes[0].addr = "2001:db8:abcd::1".parse().unwrap();
         apply_snapshot(&mut managed.lock(), None, &scope, now, &cfg);
-        assert!(!managed.handles(7, addr(1), MAC));
+        assert!(!managed.handles(7, addr(1), MAC_BYTES));
     }
     #[test]
     fn empty_prefix_pauses_and_interface_replacement_discards_old_scope() {
@@ -1373,15 +1281,15 @@ mod tests {
             table.observe(ula, MAC, NeighbourState::Reachable, now, &config());
         }
         // The DNS scheduler must stand down for an address keepalive owns.
-        assert!(managed.handles(7, ula, MAC));
-        assert!(!managed.handles(8, ula, MAC));
+        assert!(managed.handles(7, ula, MAC_BYTES));
+        assert!(!managed.handles(8, ula, MAC_BYTES));
         let disabled = Scope {
             track_ula: false,
             ..scope
         };
         assert!(!disabled.permits(7, ula));
         apply_snapshot(&mut managed.lock(), None, &disabled, now, &config());
-        assert!(!managed.handles(7, ula, MAC));
+        assert!(!managed.handles(7, ula, MAC_BYTES));
     }
     #[test]
     fn ula_candidates_retire_and_recover_like_gua() {

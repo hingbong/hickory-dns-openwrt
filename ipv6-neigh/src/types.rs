@@ -2,7 +2,7 @@ use netlink_packet_route::neighbour::NeighbourState;
 use netlink_packet_route::route::RouteType;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::fmt::Write;
+use std::fmt::{self, Write};
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
@@ -39,6 +39,7 @@ pub(crate) fn format_mac(mac: &[u8]) -> String {
 
 /// Parse a colon-separated MAC address ("aa:bb:cc:dd:ee:ff", either case)
 /// into its six raw bytes. Returns `None` for malformed input.
+#[cfg(test)]
 pub(crate) fn parse_mac(s: &str) -> Option<[u8; 6]> {
     let mut out = [0u8; 6];
     let mut parts = s.split(':');
@@ -53,6 +54,81 @@ pub(crate) fn parse_mac(s: &str) -> Option<[u8; 6]> {
         return None;
     }
     Some(out)
+}
+
+/// MAC address carried by a neighbour observation.
+///
+/// `Empty` preserves the legacy "missing or zero-length lladdr" sentinel,
+/// `Bytes` holds a six-byte address (which may still fail unicast validation),
+/// and `Invalid` marks an unusable non-empty length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ObservedMac {
+    Empty,
+    Bytes([u8; 6]),
+    Invalid,
+}
+
+impl ObservedMac {
+    pub(crate) fn from_raw(raw: &[u8]) -> Self {
+        if raw.is_empty() {
+            Self::Empty
+        } else {
+            match <[u8; 6]>::try_from(raw) {
+                Ok(bytes) => Self::Bytes(bytes),
+                Err(_) => Self::Invalid,
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub(crate) fn bytes(self) -> Option<[u8; 6]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::Empty | Self::Invalid => None,
+        }
+    }
+
+    pub(crate) fn valid_unicast(self) -> Option<[u8; 6]> {
+        let bytes = self.bytes()?;
+        let [first, ..] = bytes;
+        (bytes != [0; 6] && (first & 1) == 0).then_some(bytes)
+    }
+
+    pub(crate) fn matches(self, mac: [u8; 6]) -> bool {
+        self.bytes() == Some(mac)
+    }
+}
+
+impl fmt::Display for ObservedMac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => Ok(()),
+            Self::Invalid => f.write_str("invalid"),
+            Self::Bytes(bytes) => {
+                for (index, byte) in bytes.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(":")?;
+                    }
+                    write!(f, "{byte:02x}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for ObservedMac {
+    fn from(mac: &str) -> Self {
+        if mac.is_empty() {
+            Self::Empty
+        } else {
+            parse_mac(mac).map_or(Self::Invalid, Self::Bytes)
+        }
+    }
 }
 
 /// Whether a neighbour is eligible for keepalive tracking.
@@ -81,7 +157,7 @@ pub(crate) struct Neigh {
     pub(crate) state: NeighbourState,
     pub(crate) kind: RouteType,
     pub(crate) inet: IpAddr,
-    pub(crate) mac: String,
+    pub(crate) mac: ObservedMac,
     pub(crate) observed_at: Instant,
 }
 
@@ -99,7 +175,7 @@ pub(crate) struct LanPrefix {
 /// - next_probe_due: computed by the scheduler; next time this entry should be probed
 pub(crate) struct RegisteredEntry {
     /// MAC address from the neighbour entry; used to detect DHCP hostname renames.
-    pub(crate) mac: String,
+    pub(crate) mac: [u8; 6],
     pub(crate) last_confirmed: Instant,
     pub(crate) next_probe_due: Instant,
     pub(crate) ifindex: u32,
@@ -209,6 +285,7 @@ impl<V> HostIpMap<V> {
 
 /// Compute a stable jitter offset for a (mac, ip) pair within the given interval window.
 /// Uses a deterministic hash so the phase is preserved across daemon restarts.
+/// Hashing the typed values directly avoids formatting MAC and IP strings.
 ///
 /// interval_secs must be > 0; passing 0 will panic (the caller is expected to
 /// guard this via initial_next_probe_due() which returns a far-future sentinel).
@@ -217,7 +294,7 @@ impl<V> HostIpMap<V> {
 ///
 /// Panics when `interval_secs` is 0.
 #[must_use = "jitter offset is discarded"]
-pub(crate) fn stable_jitter_offset(mac: &str, ip: &str, interval_secs: u64) -> Duration {
+pub(crate) fn stable_jitter_offset(mac: [u8; 6], ip: impl Hash, interval_secs: u64) -> Duration {
     assert!(
         interval_secs > 0,
         "stable_jitter_offset: interval_secs must be > 0"
@@ -280,17 +357,35 @@ mod tests {
 
     #[test]
     fn jitter_is_deterministic_and_in_range() {
-        let a = stable_jitter_offset("aa:bb:cc:dd:ee:ff", "fd0f::1", 15);
-        let b = stable_jitter_offset("aa:bb:cc:dd:ee:ff", "fd0f::1", 15);
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+        let ip: IpAddr = "fd0f::1".parse().unwrap();
+        let a = stable_jitter_offset(mac, ip, 15);
+        let b = stable_jitter_offset(mac, ip, 15);
         assert_eq!(a, b);
         assert!(a < Duration::from_secs(15));
     }
 
     #[test]
     fn jitter_differs_for_different_pairs() {
-        let a = stable_jitter_offset("aa:bb:cc:dd:ee:ff", "fd0f::1", 3600);
-        let b = stable_jitter_offset("aa:bb:cc:dd:ee:fe", "fd0f::1", 3600);
+        let ip: Ipv6Addr = "fd0f::1".parse().unwrap();
+        let a = stable_jitter_offset([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff], ip, 3600);
+        let b = stable_jitter_offset([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xfe], ip, 3600);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn observed_mac_formats_canonical_hex_and_tracks_empty_invalid() {
+        assert_eq!(ObservedMac::Empty.to_string(), "");
+        assert_eq!(ObservedMac::Invalid.to_string(), "invalid");
+        let mac = ObservedMac::Bytes([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        assert_eq!(mac.to_string(), "aa:bb:cc:dd:ee:ff");
+        assert_eq!(mac.bytes(), Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]));
+        assert_eq!(
+            mac.valid_unicast(),
+            Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
+        );
+        assert!(ObservedMac::from_raw(&[1, 2]).bytes().is_none());
+        assert!(ObservedMac::from_raw(&[]).is_empty());
     }
 
     #[test]

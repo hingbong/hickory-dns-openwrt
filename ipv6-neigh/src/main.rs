@@ -40,7 +40,7 @@ use reconcile::{
     do_delete_dns, prefers_new_ula, process_new_neigh, prune_renamed, prune_ula_for_host,
     reconcile_dns, ula_at_limit,
 };
-use types::{HostIpMap, Neigh, RegisteredEntry, format_mac, stable_jitter_offset};
+use types::{HostIpMap, Neigh, ObservedMac, RegisteredEntry, format_mac, stable_jitter_offset};
 
 #[derive(Debug, Parser)]
 #[clap()]
@@ -182,46 +182,44 @@ fn should_publish_state(state: NeighbourState) -> bool {
 /// link-layer address); a non-empty unmatched MAC returns `None`.
 fn remove_registered_key(
     registered: &mut HostIpMap<RegisteredEntry>,
-    leases: &HashMap<String, String>,
-    mac: &str,
+    leases: &HashMap<[u8; 6], String>,
+    mac: ObservedMac,
     ip_str: &str,
 ) -> Option<((String, String), RegisteredEntry)> {
-    if let Some(hostname) = leases.get(mac)
+    if let Some(mac) = mac.bytes()
+        && let Some(hostname) = leases.get(&mac)
         && let Some(removed) = registered.remove_entry(hostname, ip_str)
     {
         return Some(removed);
     }
-    let hostname = if !mac.is_empty() {
-        registered.iter().find_map(|((hostname, ip), entry)| {
-            (ip == ip_str && entry.mac == mac).then(|| hostname.to_owned())
-        })
-    } else {
-        registered
+    let hostname = match mac {
+        ObservedMac::Empty => registered
             .iter()
-            .find_map(|((hostname, ip), _)| (ip == ip_str).then(|| hostname.to_owned()))
+            .find_map(|((hostname, ip), _)| (ip == ip_str).then(|| hostname.to_owned())),
+        ObservedMac::Bytes(mac) => registered.iter().find_map(|((hostname, ip), entry)| {
+            (ip == ip_str && entry.mac == mac).then(|| hostname.to_owned())
+        }),
+        ObservedMac::Invalid => None,
     }?;
     registered.remove_entry(&hostname, ip_str)
 }
 
 fn displaced_records(
     registered: &HostIpMap<RegisteredEntry>,
-    leases: &HashMap<String, String>,
+    leases: &HashMap<[u8; 6], String>,
     neigh: &Neigh,
     ip: &str,
 ) -> Vec<String> {
-    if !types::parse_mac(&neigh.mac).is_some_and(|mac| {
-        let [first, ..] = mac;
-        mac != [0; 6] && (first & 1) == 0
-    }) {
+    let Some(mac) = neigh.mac.valid_unicast() else {
         return Vec::new();
-    }
+    };
     registered
         .iter()
         .filter_map(|((host, addr), entry)| {
             let displaced = addr == ip
                 && entry.ifindex == neigh.ifindex
-                && entry.mac != neigh.mac
-                && leases.get(&neigh.mac).map(String::as_str) != Some(host);
+                && entry.mac != mac
+                && leases.get(&mac).map(String::as_str) != Some(host);
             displaced.then(|| host.to_owned())
         })
         .collect()
@@ -235,7 +233,7 @@ fn displaced_records(
 /// conditional on the reverse record still pointing at the old hostname.
 async fn delete_displaced_records(
     registered: &mut HostIpMap<RegisteredEntry>,
-    leases: &HashMap<String, String>,
+    leases: &HashMap<[u8; 6], String>,
     neigh: &Neigh,
     ip_str: &str,
     updater: &db::DnsUpdater,
@@ -319,7 +317,7 @@ fn normalize_router_aliases(
 /// Compute the initial `next_probe_due` for a (mac, ip) pair using a stable
 /// jitter offset. When `interval` is 0 (probing disabled), returns a far-future
 /// sentinel so the scheduler never reaches it.
-fn initial_next_probe_due(now: Instant, mac: &str, ip: &str, interval: u64) -> Instant {
+fn initial_next_probe_due(now: Instant, mac: [u8; 6], ip: IpAddr, interval: u64) -> Instant {
     if interval == 0 {
         return now + Duration::from_secs(365 * 24 * 3600);
     }
@@ -436,13 +434,13 @@ async fn load_initial_leases() -> op::Leases {
 /// stale mapping alive through the orphan fallback.
 #[must_use = "predicate result is discarded"]
 fn lease_mapping_is_retained(
-    mac: &str,
+    mac: [u8; 6],
     hostname: &str,
-    new_leases: &HashMap<String, String>,
+    new_leases: &HashMap<[u8; 6], String>,
     registered: &HostIpMap<RegisteredEntry>,
     last_axfr_hostnames: &HashSet<String>,
 ) -> bool {
-    if new_leases.contains_key(mac) {
+    if new_leases.contains_key(&mac) {
         return true;
     }
     if new_leases.values().any(|current| current == hostname) {
@@ -463,8 +461,8 @@ fn lease_mapping_is_retained(
 /// yet re-leased are preserved so a DHCP server restart does not lose mappings
 /// for clients that have not renewed yet.
 fn merge_refreshed_leases(
-    leases: &mut HashMap<String, String>,
-    new_leases: HashMap<String, String>,
+    leases: &mut HashMap<[u8; 6], String>,
+    new_leases: HashMap<[u8; 6], String>,
     registered: &HostIpMap<RegisteredEntry>,
     last_axfr_hostnames: &HashSet<String>,
     probe_interval: u64,
@@ -474,7 +472,7 @@ fn merge_refreshed_leases(
     // must be running for the DNS cross-reference to be meaningful.
     if !new_leases.is_empty() && probe_interval > 0 {
         leases.retain(|mac, hostname| {
-            lease_mapping_is_retained(mac, hostname, &new_leases, registered, last_axfr_hostnames)
+            lease_mapping_is_retained(*mac, hostname, &new_leases, registered, last_axfr_hostnames)
         });
     }
     for (mac, hostname) in new_leases {
@@ -505,7 +503,7 @@ fn admits_new_record(
     neigh: &Neigh,
     _hostname: &str,
     registered: &HostIpMap<RegisteredEntry>,
-    preferred_v6: &HashMap<String, Ipv6Addr>,
+    preferred_v6: &HashMap<[u8; 6], Ipv6Addr>,
     max_ula_per_host: usize,
 ) -> bool {
     let IpAddr::V6(addr) = neigh.inet else {
@@ -514,8 +512,11 @@ fn admits_new_record(
     if !if_ipv6_in_private_subnet(&addr) {
         return true;
     }
-    !ula_at_limit(registered, &neigh.mac, max_ula_per_host)
-        || prefers_new_ula(&neigh.mac, addr, registered, preferred_v6)
+    let Some(mac) = neigh.mac.bytes() else {
+        return true;
+    };
+    !ula_at_limit(registered, mac, max_ula_per_host)
+        || prefers_new_ula(mac, addr, registered, preferred_v6)
 }
 
 /// Register a new REACHABLE neighbour in DNS and add it to `registered`.
@@ -531,7 +532,7 @@ async fn try_register_neigh(
     hostname: &str,
     ip_str: &str,
     registered: &mut HostIpMap<RegisteredEntry>,
-    leases: &HashMap<String, String>,
+    leases: &HashMap<[u8; 6], String>,
     updater: &db::DnsUpdater,
     max_ula_per_host: usize,
     private_subnet_v6: bool,
@@ -549,6 +550,10 @@ async fn try_register_neigh(
         return false;
     }
 
+    let Some(mac) = neigh.mac.bytes() else {
+        trace!("no lease for mac {}, skipping DNS update", neigh.mac);
+        return false;
+    };
     if !process_new_neigh(neigh, updater, leases, private_subnet_v6).await {
         return false;
     }
@@ -557,9 +562,9 @@ async fn try_register_neigh(
     registered.insert(
         (hostname.to_owned(), ip_str.to_owned()),
         RegisteredEntry {
-            mac: neigh.mac.clone(),
+            mac,
             last_confirmed: neigh.observed_at,
-            next_probe_due: initial_next_probe_due(now, &neigh.mac, ip_str, probe_interval),
+            next_probe_due: initial_next_probe_due(now, mac, neigh.inet, probe_interval),
             ifindex: neigh.ifindex,
         },
     );
@@ -571,7 +576,7 @@ async fn try_register_neigh(
         && if_ipv6_in_private_subnet(&addr)
     {
         prune_ula_for_host(
-            &neigh.mac,
+            mac,
             max_ula_per_host,
             (hostname, ip_str),
             registered,
@@ -583,8 +588,24 @@ async fn try_register_neigh(
 }
 
 fn parse_neighbour_message(neigh: &NeighbourMessage, private_subnet_v4: bool) -> Option<Neigh> {
-    let state = neigh.header.state;
+    parse_neighbour_message_for_state(neigh, private_subnet_v4, neigh.header.state)
+}
 
+/// Parse a removal notification with deletion semantics: the message keeps
+/// its last known state, but cleanup treats it as FAILED so entries deleted
+/// without a link-layer address still match by IP.
+fn parse_deleted_neighbour_message(
+    neigh: &NeighbourMessage,
+    private_subnet_v4: bool,
+) -> Option<Neigh> {
+    parse_neighbour_message_for_state(neigh, private_subnet_v4, NeighbourState::Failed)
+}
+
+fn parse_neighbour_message_for_state(
+    neigh: &NeighbourMessage,
+    private_subnet_v4: bool,
+    state: NeighbourState,
+) -> Option<Neigh> {
     // Filter out static and incomplete entries
     if matches!(state, NeighbourState::Permanent | NeighbourState::Noarp) {
         return None;
@@ -612,24 +633,24 @@ fn parse_neighbour_message(neigh: &NeighbourMessage, private_subnet_v4: bool) ->
     let kind = neigh.header.kind;
     let ifindex = neigh.header.ifindex;
 
-    let mac_str = neigh.attributes.iter().find_map(|attr| match attr {
-        NeighbourAttribute::LinkLayerAddress(mac) => Some(format_mac(mac)),
+    let mac = neigh.attributes.iter().find_map(|attr| match attr {
+        NeighbourAttribute::LinkLayerAddress(mac) => Some(ObservedMac::from_raw(mac)),
         _ => None,
     });
 
     // FAILED events may arrive without a hardware address (e.g. when ARP/NDP never
     // succeeded, or the kernel cleared the lladdr on failure). Allow them through
     // with an empty MAC so the FAILED handler can fall back to IP-based lookup.
-    let mac_str = match mac_str {
+    let mac = match mac {
         Some(mac) => mac,
-        None if matches!(state, NeighbourState::Failed) => String::new(),
+        None if matches!(state, NeighbourState::Failed) => ObservedMac::Empty,
         None => return None,
     };
 
     // Filter out empty or all-zero MACs for non-FAILED states
     // (router own addresses, incomplete entries).
     if !matches!(state, NeighbourState::Failed)
-        && (mac_str.is_empty() || mac_str == "00:00:00:00:00:00")
+        && (mac.is_empty() || mac == ObservedMac::Bytes([0; 6]))
     {
         return None;
     }
@@ -639,7 +660,7 @@ fn parse_neighbour_message(neigh: &NeighbourMessage, private_subnet_v4: bool) ->
         state,
         kind,
         inet: addr,
-        mac: mac_str,
+        mac,
         observed_at: Instant::now(),
     })
 }
@@ -680,7 +701,7 @@ fn status_registered(
             serde_json::json!({
                 "hostname": hostname,
                 "ip": ip,
-                "mac": entry.mac,
+                "mac": format_mac(&entry.mac),
                 "ifindex": entry.ifindex,
                 "last_confirmed_ago_secs": now
                     .saturating_duration_since(entry.last_confirmed)
@@ -696,8 +717,8 @@ fn status_registered(
 }
 
 fn status_leases(
-    leases: &HashMap<String, String>,
-    preferred_v6: &HashMap<String, Ipv6Addr>,
+    leases: &HashMap<[u8; 6], String>,
+    preferred_v6: &HashMap<[u8; 6], Ipv6Addr>,
 ) -> serde_json::Value {
     let mut hostnames: Vec<_> = leases.iter().collect();
     hostnames.sort();
@@ -705,7 +726,7 @@ fn status_leases(
         .into_iter()
         .map(|(mac, hostname)| {
             serde_json::json!({
-                "mac": mac,
+                "mac": format_mac(mac),
                 "hostname": hostname,
             })
         })
@@ -716,7 +737,7 @@ fn status_leases(
         .into_iter()
         .map(|(mac, addr)| {
             serde_json::json!({
-                "mac": mac,
+                "mac": format_mac(mac),
                 "addr": addr.to_string(),
             })
         })
@@ -867,8 +888,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Load DHCP leases (mac -> hostname) and the DHCPv6 preferred ULA map.
     let initial_leases = load_initial_leases().await;
-    let mut leases: HashMap<String, String> = initial_leases.hostnames;
-    let mut preferred_v6: HashMap<String, Ipv6Addr> = initial_leases.preferred_v6;
+    let mut leases: HashMap<[u8; 6], String> = initial_leases.hostnames;
+    let mut preferred_v6: HashMap<[u8; 6], Ipv6Addr> = initial_leases.preferred_v6;
 
     let mut registered: HostIpMap<RegisteredEntry> = HostIpMap::new();
     let mut dns_orphan_since: HostIpMap<Instant> = HostIpMap::new();
@@ -964,7 +985,7 @@ async fn main() -> anyhow::Result<()> {
                                     if let Some((key, entry)) = remove_registered_key(
                                         &mut registered,
                                         &leases,
-                                        &neigh.mac,
+                                        neigh.mac,
                                         &ip_str,
                                     ) && !do_delete_dns(&key.0, neigh.inet, &updater).await
                                     {
@@ -995,20 +1016,21 @@ async fn main() -> anyhow::Result<()> {
                                     }
                                     IpAddr::V4(addr) => {
                                         let ip = IpAddr::V4(addr);
-                                        let result =
-                                            match probe::known_unicast_mac(&neigh.mac) {
-                                                Ok(mac) => {
-                                                    probe::probe_known_neighbour(
-                                                        &handle,
-                                                        neigh.ifindex,
-                                                        ip,
-                                                        mac,
-                                                        Some(neigh.state),
-                                                    )
-                                                    .await
-                                                }
-                                                Err(error) => Err(error),
-                                            };
+                                        let result = match neigh.mac.valid_unicast() {
+                                            Some(mac) => {
+                                                probe::probe_known_neighbour(
+                                                    &handle,
+                                                    neigh.ifindex,
+                                                    ip,
+                                                    mac,
+                                                    Some(neigh.state),
+                                                )
+                                                .await
+                                            }
+                                            None => {
+                                                Err(format!("not a unicast neighbour mac: {}", neigh.mac))
+                                            }
+                                        };
                                         probe_failures.report(ip, &result);
                                     }
                                 }
@@ -1020,7 +1042,7 @@ async fn main() -> anyhow::Result<()> {
                                 if let Some((key, entry)) = remove_registered_key(
                                     &mut registered,
                                     &leases,
-                                    &neigh.mac,
+                                    neigh.mac,
                                     &ip_str,
                                 ) {
                                     info!("FAILED: removing {} -> {}", key.0, neigh.inet);
@@ -1032,16 +1054,18 @@ async fn main() -> anyhow::Result<()> {
                             }
 
                             if should_publish_state(neigh.state) {
-                                if let Some(hostname) = leases.get(&neigh.mac) {
+                                let lease = neigh
+                                    .mac
+                                    .bytes()
+                                    .and_then(|mac| leases.get(&mac).map(|hostname| (mac, hostname)));
+                                if let Some((mac, hostname)) = lease {
                                     let mut owner_registered = false;
                                     if let Some(entry) = registered.get_mut(hostname, &ip_str) {
                                         // Already registered — only update reachability
                                         // timestamp.
                                         entry.last_confirmed = neigh.observed_at;
                                         entry.ifindex = neigh.ifindex;
-                                        if entry.mac != neigh.mac {
-                                            entry.mac.clone_from(&neigh.mac);
-                                        }
+                                        entry.mac = mac;
                                         owner_registered = true;
                                     } else {
                                         trace!("New neighbour: {:?}", neigh);
@@ -1099,18 +1123,17 @@ async fn main() -> anyhow::Result<()> {
                                 NeighbourState::Stale
                                     | NeighbourState::Delay
                                     | NeighbourState::Probe
-                            ) && let Some(hostname) = leases.get(&neigh.mac)
+                            ) && let Some(mac) = neigh.mac.bytes()
+                                && let Some(hostname) = leases.get(&mac)
                                 && let Some(entry) = registered.get_mut(hostname, &ip_str)
                             {
                                 entry.ifindex = neigh.ifindex;
-                                if entry.mac != neigh.mac {
-                                    entry.mac.clone_from(&neigh.mac);
-                                }
+                                entry.mac = mac;
                             }
                         }
-                        NeighbourEvent::Del(del_neigh) => {
+                        NeighbourEvent::Del(observed) => {
                             let Some(neigh) =
-                                parse_neighbour_message(&del_neigh, private_subnet_v4)
+                                parse_deleted_neighbour_message(&observed.message, private_subnet_v4)
                             else {
                                 continue;
                             };
@@ -1123,7 +1146,7 @@ async fn main() -> anyhow::Result<()> {
                             if let Some((key, entry)) = remove_registered_key(
                                 &mut registered,
                                 &leases,
-                                &neigh.mac,
+                                neigh.mac,
                                 &ip_str,
                             ) && !do_delete_dns(&key.0, neigh.inet, &updater).await
                             {
@@ -1195,7 +1218,7 @@ async fn main() -> anyhow::Result<()> {
                             if let Some((key, entry)) = remove_registered_key(
                                 &mut registered,
                                 &leases,
-                                &neigh.mac,
+                                neigh.mac,
                                 &ip_str,
                             ) {
                                 info!(
@@ -1220,7 +1243,10 @@ async fn main() -> anyhow::Result<()> {
                             continue;
                         }
                         let ip_str = neigh.inet.to_string();
-                        let Some(hostname) = leases.get(&neigh.mac) else {
+                        let Some(mac) = neigh.mac.bytes() else {
+                            continue;
+                        };
+                        let Some(hostname) = leases.get(&mac) else {
                             continue;
                         };
                         let mut owner_registered = false;
@@ -1228,9 +1254,7 @@ async fn main() -> anyhow::Result<()> {
                             // Already registered — only update reachability timestamp.
                             entry.last_confirmed = neigh.observed_at;
                             entry.ifindex = neigh.ifindex;
-                            if entry.mac != neigh.mac {
-                                entry.mac.clone_from(&neigh.mac);
-                            }
+                            entry.mac = mac;
                             owner_registered = true;
                         } else if !admits_new_record(
                             neigh,
@@ -1393,6 +1417,10 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    fn test_mac(value: &str) -> [u8; 6] {
+        types::parse_mac(value).expect("valid test MAC")
+    }
+
     fn neighbour_message(state: NeighbourState, lladdr: Option<&[u8]>) -> NeighbourMessage {
         let mut msg = NeighbourMessage::default();
         msg.header.ifindex = 3;
@@ -1413,7 +1441,7 @@ mod tests {
         let with_mac = neighbour_message(NeighbourState::Reachable, Some(&[2, 0, 0, 0, 0, 1]));
         let neigh =
             parse_neighbour_message(&with_mac, false).expect("reachable neighbour with lladdr");
-        assert_eq!(neigh.mac, "02:00:00:00:00:01");
+        assert_eq!(neigh.mac, ObservedMac::Bytes([2, 0, 0, 0, 0, 1]));
         assert_eq!(neigh.inet, IpAddr::V6("2001:db8::1".parse().unwrap()));
 
         let without_mac = neighbour_message(NeighbourState::Reachable, None);
@@ -1421,6 +1449,16 @@ mod tests {
 
         let failed = neighbour_message(NeighbourState::Failed, None);
         let neigh = parse_neighbour_message(&failed, false).expect("FAILED may omit lladdr");
+        assert!(neigh.mac.is_empty());
+    }
+
+    #[test]
+    fn parse_deleted_neighbour_message_applies_failed_semantics_without_copying() {
+        let last_known = neighbour_message(NeighbourState::Permanent, None);
+        assert!(parse_neighbour_message(&last_known, false).is_none());
+        let neigh = parse_deleted_neighbour_message(&last_known, false)
+            .expect("deletion treats the last state as FAILED");
+        assert_eq!(neigh.state, NeighbourState::Failed);
         assert!(neigh.mac.is_empty());
     }
 
@@ -1447,7 +1485,7 @@ mod tests {
             registered.insert(
                 (host.to_owned(), ip.to_owned()),
                 RegisteredEntry {
-                    mac: mac.to_owned(),
+                    mac: test_mac(mac),
                     ifindex: 3,
                     next_probe_due: now,
                     last_confirmed: now,
@@ -1462,7 +1500,7 @@ mod tests {
             state: NeighbourState::Reachable,
             observed_at: now,
         };
-        let leases = HashMap::from([(neigh.mac.clone(), "new".into())]);
+        let leases = HashMap::from([(test_mac("02:00:00:00:00:02"), "new".into())]);
         assert_eq!(
             displaced_records(&registered, &leases, &neigh, ip),
             vec!["old".to_string()]
@@ -1500,7 +1538,7 @@ mod tests {
         }
         fn entry(mac: &str, at: Instant) -> RegisteredEntry {
             RegisteredEntry {
-                mac: mac.into(),
+                mac: test_mac(mac),
                 last_confirmed: at,
                 next_probe_due: at,
                 ifindex: 3,
@@ -1537,7 +1575,7 @@ mod tests {
         assert_eq!(registered.iter().count(), 1);
 
         // The DHCPv6-preferred address replaces it exactly once.
-        let preferred = HashMap::from([(MAC.to_owned(), preferred_addr.parse().unwrap())]);
+        let preferred = HashMap::from([(test_mac(MAC), preferred_addr.parse().unwrap())]);
         let at = now + Duration::from_secs(300);
         assert!(admits_new_record(
             &neigh(preferred_addr, MAC, at),
@@ -1572,20 +1610,20 @@ mod tests {
     #[test]
     fn merge_refreshed_leases_prunes_before_merging_and_consumes_entries() {
         let new_leases = HashMap::from([
-            ("aa:aa:aa:aa:aa:aa".to_string(), "updated".to_string()),
-            ("bb:bb:bb:bb:bb:bb".to_string(), "reused".to_string()),
+            (test_mac("aa:aa:aa:aa:aa:aa"), "updated".to_string()),
+            (test_mac("bb:bb:bb:bb:bb:bb"), "reused".to_string()),
         ]);
         let mut leases = HashMap::from([
-            ("aa:aa:aa:aa:aa:aa".to_string(), "old".to_string()),
-            ("cc:cc:cc:cc:cc:cc".to_string(), "reused".to_string()),
-            ("dd:dd:dd:dd:dd:dd".to_string(), "kept".to_string()),
-            ("ee:ee:ee:ee:ee:ee".to_string(), "gone".to_string()),
+            (test_mac("aa:aa:aa:aa:aa:aa"), "old".to_string()),
+            (test_mac("cc:cc:cc:cc:cc:cc"), "reused".to_string()),
+            (test_mac("dd:dd:dd:dd:dd:dd"), "kept".to_string()),
+            (test_mac("ee:ee:ee:ee:ee:ee"), "gone".to_string()),
         ]);
         let mut registered = HostIpMap::new();
         registered.insert(
             ("kept".to_string(), "192.0.2.10".to_string()),
             RegisteredEntry {
-                mac: "dd:dd:dd:dd:dd:dd".to_string(),
+                mac: test_mac("dd:dd:dd:dd:dd:dd"),
                 last_confirmed: Instant::now(),
                 next_probe_due: Instant::now(),
                 ifindex: 1,
@@ -1595,39 +1633,51 @@ mod tests {
 
         merge_refreshed_leases(&mut leases, new_leases, &registered, &axfr, 15);
         assert_eq!(
-            leases.get("aa:aa:aa:aa:aa:aa").map(String::as_str),
+            leases
+                .get(&test_mac("aa:aa:aa:aa:aa:aa"))
+                .map(String::as_str),
             Some("updated")
         );
         assert_eq!(
-            leases.get("bb:bb:bb:bb:bb:bb").map(String::as_str),
+            leases
+                .get(&test_mac("bb:bb:bb:bb:bb:bb"))
+                .map(String::as_str),
             Some("reused")
         );
-        assert_eq!(leases.get("cc:cc:cc:cc:cc:cc"), None);
+        assert_eq!(leases.get(&test_mac("cc:cc:cc:cc:cc:cc")), None);
         assert_eq!(
-            leases.get("dd:dd:dd:dd:dd:dd").map(String::as_str),
+            leases
+                .get(&test_mac("dd:dd:dd:dd:dd:dd"))
+                .map(String::as_str),
             Some("kept")
         );
-        assert_eq!(leases.get("ee:ee:ee:ee:ee:ee"), None);
+        assert_eq!(leases.get(&test_mac("ee:ee:ee:ee:ee:ee")), None);
 
         // With probing disabled, retain pruning is skipped and only the merge
         // of refreshed entries happens.
         let mut leases = HashMap::from([
-            ("cc:cc:cc:cc:cc:cc".to_string(), "reused".to_string()),
-            ("ee:ee:ee:ee:ee:ee".to_string(), "gone".to_string()),
+            (test_mac("cc:cc:cc:cc:cc:cc"), "reused".to_string()),
+            (test_mac("ee:ee:ee:ee:ee:ee"), "gone".to_string()),
         ]);
-        let refreshed = HashMap::from([("aa:aa:aa:aa:aa:aa".to_string(), "new".to_string())]);
+        let refreshed = HashMap::from([(test_mac("aa:aa:aa:aa:aa:aa"), "new".to_string())]);
         merge_refreshed_leases(&mut leases, refreshed, &HostIpMap::new(), &axfr, 0);
         assert_eq!(leases.len(), 3);
         assert_eq!(
-            leases.get("aa:aa:aa:aa:aa:aa").map(String::as_str),
+            leases
+                .get(&test_mac("aa:aa:aa:aa:aa:aa"))
+                .map(String::as_str),
             Some("new")
         );
         assert_eq!(
-            leases.get("cc:cc:cc:cc:cc:cc").map(String::as_str),
+            leases
+                .get(&test_mac("cc:cc:cc:cc:cc:cc"))
+                .map(String::as_str),
             Some("reused")
         );
         assert_eq!(
-            leases.get("ee:ee:ee:ee:ee:ee").map(String::as_str),
+            leases
+                .get(&test_mac("ee:ee:ee:ee:ee:ee"))
+                .map(String::as_str),
             Some("gone")
         );
     }
@@ -1636,7 +1686,7 @@ mod tests {
     fn remove_registered_key_handles_renames_and_empty_mac() {
         fn entry(mac: &str) -> RegisteredEntry {
             RegisteredEntry {
-                mac: mac.to_owned(),
+                mac: test_mac(mac),
                 last_confirmed: Instant::now(),
                 next_probe_due: Instant::now(),
                 ifindex: 1,
@@ -1649,12 +1699,16 @@ mod tests {
             entry("aa:aa:aa:aa:aa:aa"),
         );
         let mut leases = HashMap::new();
-        leases.insert("aa:aa:aa:aa:aa:aa".to_string(), "new".to_string());
+        leases.insert(test_mac("aa:aa:aa:aa:aa:aa"), "new".to_string());
 
         // Renamed: exact new key is absent, MAC+IP finds the old entry.
-        let ((host, ip), _) =
-            remove_registered_key(&mut registered, &leases, "aa:aa:aa:aa:aa:aa", "10.0.0.5")
-                .expect("renamed key removed");
+        let ((host, ip), _) = remove_registered_key(
+            &mut registered,
+            &leases,
+            ObservedMac::Bytes(test_mac("aa:aa:aa:aa:aa:aa")),
+            "10.0.0.5",
+        )
+        .expect("renamed key removed");
         assert_eq!((host.as_str(), ip.as_str()), ("old", "10.0.0.5"));
         assert!(registered.get("old", "10.0.0.5").is_none());
 
@@ -1667,9 +1721,13 @@ mod tests {
             ("new".to_string(), "10.0.0.5".to_string()),
             entry("aa:aa:aa:aa:aa:aa"),
         );
-        let ((host, ip), _) =
-            remove_registered_key(&mut registered, &leases, "aa:aa:aa:aa:aa:aa", "10.0.0.5")
-                .expect("new key removed");
+        let ((host, ip), _) = remove_registered_key(
+            &mut registered,
+            &leases,
+            ObservedMac::Bytes(test_mac("aa:aa:aa:aa:aa:aa")),
+            "10.0.0.5",
+        )
+        .expect("new key removed");
         assert_eq!((host.as_str(), ip.as_str()), ("new", "10.0.0.5"));
         assert!(registered.get("old", "10.0.0.5").is_some());
 
@@ -1679,10 +1737,13 @@ mod tests {
             ("old".to_string(), "10.0.0.5".to_string()),
             entry("aa:aa:aa:aa:aa:aa"),
         );
-        let ((host, ip), _) = remove_registered_key(&mut only_old, &leases, "", "10.0.0.5")
-            .expect("IP-only fallback removes old key");
+        let ((host, ip), _) =
+            remove_registered_key(&mut only_old, &leases, ObservedMac::Empty, "10.0.0.5")
+                .expect("IP-only fallback removes old key");
         assert_eq!((host.as_str(), ip.as_str()), ("old", "10.0.0.5"));
-        assert!(remove_registered_key(&mut only_old, &leases, "", "10.0.0.6").is_none());
+        assert!(
+            remove_registered_key(&mut only_old, &leases, ObservedMac::Empty, "10.0.0.6").is_none()
+        );
 
         // A non-empty MAC that matches no registered entry must not fall back
         // to another owner's IP-only record.
@@ -1691,16 +1752,11 @@ mod tests {
             ("old".to_string(), "10.0.0.5".to_string()),
             entry("aa:aa:aa:aa:aa:aa"),
         );
-        assert!(
-            remove_registered_key(&mut only_old, &leases, "bb:bb:bb:bb:bb:bb", "10.0.0.5")
-                .is_none()
-        );
+        let bb_mac = ObservedMac::Bytes(test_mac("bb:bb:bb:bb:bb:bb"));
+        assert!(remove_registered_key(&mut only_old, &leases, bb_mac, "10.0.0.5").is_none());
         assert!(only_old.get("old", "10.0.0.5").is_some());
-        leases.insert("bb:bb:bb:bb:bb:bb".to_string(), "new".to_string());
-        assert!(
-            remove_registered_key(&mut only_old, &leases, "bb:bb:bb:bb:bb:bb", "10.0.0.5")
-                .is_none()
-        );
+        leases.insert(test_mac("bb:bb:bb:bb:bb:bb"), "new".to_string());
+        assert!(remove_registered_key(&mut only_old, &leases, bb_mac, "10.0.0.5").is_none());
         assert!(only_old.get("old", "10.0.0.5").is_some());
     }
 
@@ -1708,7 +1764,7 @@ mod tests {
     fn lease_mapping_retention_drops_reused_hostname() {
         fn entry(mac: &str) -> RegisteredEntry {
             RegisteredEntry {
-                mac: mac.to_owned(),
+                mac: test_mac(mac),
                 last_confirmed: Instant::now(),
                 next_probe_due: Instant::now(),
                 ifindex: 1,
@@ -1716,8 +1772,8 @@ mod tests {
         }
 
         let new_leases = HashMap::from([
-            ("aa:aa:aa:aa:aa:aa".to_string(), "kept".to_string()),
-            ("bb:bb:bb:bb:bb:bb".to_string(), "reused".to_string()),
+            (test_mac("aa:aa:aa:aa:aa:aa"), "kept".to_string()),
+            (test_mac("bb:bb:bb:bb:bb:bb"), "reused".to_string()),
         ]);
         let mut registered = HostIpMap::new();
         registered.insert(
@@ -1732,7 +1788,7 @@ mod tests {
 
         // A MAC present in the refreshed table always survives.
         assert!(lease_mapping_is_retained(
-            "aa:aa:aa:aa:aa:aa",
+            test_mac("aa:aa:aa:aa:aa:aa"),
             "reused",
             &new_leases,
             &registered,
@@ -1742,7 +1798,7 @@ mod tests {
         // An old MAC is dropped when a refreshed MAC now claims the hostname,
         // even though the hostname still appears in registered and AXFR.
         assert!(!lease_mapping_is_retained(
-            "dd:dd:dd:dd:dd:dd",
+            test_mac("dd:dd:dd:dd:dd:dd"),
             "reused",
             &new_leases,
             &registered,
@@ -1751,14 +1807,14 @@ mod tests {
 
         // Without hostname reuse, registered/AXFR references keep the mapping.
         assert!(lease_mapping_is_retained(
-            "cc:cc:cc:cc:cc:cc",
+            test_mac("cc:cc:cc:cc:cc:cc"),
             "registered-only",
             &new_leases,
             &registered,
             &axfr
         ));
         assert!(lease_mapping_is_retained(
-            "ee:ee:ee:ee:ee:ee",
+            test_mac("ee:ee:ee:ee:ee:ee"),
             "axfr-only",
             &new_leases,
             &registered,
@@ -1767,7 +1823,7 @@ mod tests {
 
         // No reference left: the stale MAC mapping is dropped.
         assert!(!lease_mapping_is_retained(
-            "ff:ff:ff:ff:ff:ff",
+            test_mac("ff:ff:ff:ff:ff:ff"),
             "gone",
             &new_leases,
             &registered,
@@ -1863,7 +1919,7 @@ mod tests {
         registered.insert(
             ("phone".to_owned(), "192.0.2.20".to_owned()),
             RegisteredEntry {
-                mac: "02:00:00:00:00:01".to_owned(),
+                mac: test_mac("02:00:00:00:00:01"),
                 ifindex: 3,
                 next_probe_due: now + Duration::from_secs(45),
                 last_confirmed: now,
@@ -1873,6 +1929,7 @@ mod tests {
         let disabled = status_registered(&registered, now, 0);
         let disabled_entries = disabled["entries"].as_array().unwrap();
         assert_eq!(disabled_entries.len(), 1);
+        assert_eq!(disabled_entries[0]["mac"], "02:00:00:00:00:01");
         assert_eq!(
             disabled_entries[0]["next_probe_in_secs"],
             serde_json::Value::Null
@@ -1883,5 +1940,23 @@ mod tests {
         assert_eq!(enabled_entries.len(), 1);
         let next_probe_in_secs = enabled_entries[0]["next_probe_in_secs"].as_u64().unwrap();
         assert!((44..=45).contains(&next_probe_in_secs));
+    }
+
+    #[test]
+    fn status_leases_formats_raw_mac_keys_as_canonical_hex() {
+        let leases = HashMap::from([
+            (test_mac("02:00:00:00:00:02"), "phone".to_owned()),
+            (test_mac("02:00:00:00:00:01"), "laptop".to_owned()),
+        ]);
+        let preferred = HashMap::from([(
+            test_mac("02:00:00:00:00:02"),
+            "fd00::2".parse::<Ipv6Addr>().unwrap(),
+        )]);
+        let status = status_leases(&leases, &preferred);
+        let entries = status["hostnames"].as_array().unwrap();
+        assert_eq!(entries[0]["mac"], "02:00:00:00:00:01");
+        assert_eq!(entries[0]["hostname"], "laptop");
+        assert_eq!(entries[1]["mac"], "02:00:00:00:00:02");
+        assert_eq!(status["preferred_v6"][0]["mac"], "02:00:00:00:00:02");
     }
 }

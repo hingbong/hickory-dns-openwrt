@@ -8,7 +8,7 @@ use rtnetlink::Handle;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::observer::Observer;
-use crate::types::{HostIpMap, RegisteredEntry, format_mac, parse_mac};
+use crate::types::{HostIpMap, RegisteredEntry, format_mac};
 
 /// Maximum probes to send on one 1-second scheduler tick.
 ///
@@ -199,14 +199,6 @@ fn is_unicast_mac(bytes: [u8; 6]) -> bool {
     bytes != [0; 6] && (first & 1) == 0
 }
 
-pub(crate) fn known_unicast_mac(mac: &str) -> Result<[u8; 6], String> {
-    let bytes = parse_mac(mac).ok_or_else(|| format!("invalid mac {mac}"))?;
-    if !is_unicast_mac(bytes) {
-        return Err(format!("not a unicast neighbour mac: {mac}"));
-    }
-    Ok(bytes)
-}
-
 pub(crate) fn known_unicast_mac_bytes(mac: &[u8]) -> Result<[u8; 6], String> {
     let Ok(bytes) = <[u8; 6]>::try_from(mac) else {
         return Err(format!("invalid mac {}", format_mac(mac)));
@@ -342,7 +334,7 @@ pub(crate) async fn run_probe_scheduler(
     let now = Instant::now();
     let eligible = |ip: &str, entry: &RegisteredEntry| {
         !ip.parse::<Ipv6Addr>()
-            .is_ok_and(|addr| managed.handles(entry.ifindex, addr, &entry.mac))
+            .is_ok_and(|addr| managed.handles(entry.ifindex, addr, entry.mac))
     };
     let budget = per_tick_budget(
         registered
@@ -368,7 +360,7 @@ pub(crate) async fn run_probe_scheduler(
                     let kernel_mac = observed
                         .as_ref()
                         .and_then(|entry| link_layer_mac(&entry.message));
-                    match known_unicast_mac(&entry.mac) {
+                    match known_unicast_mac_bytes(&entry.mac) {
                         Ok(mac) if !owner_matches(&mac, kernel_mac) => Ok(false),
                         Err(error) => Err(error),
                         Ok(mac) => {
@@ -509,20 +501,6 @@ mod tests {
             assert!(!needs_probe(Some(state)));
         }
     }
-    #[test]
-    fn known_mac_must_be_nonzero_unicast() {
-        assert!(known_unicast_mac("02:00:00:00:00:01").is_ok());
-        for mac in [
-            "00:00:00:00:00:00",
-            "ff:ff:ff:ff:ff:ff",
-            "33:33:00:00:00:01",
-            "02:00:00:00:00",
-            "not-a-mac",
-        ] {
-            assert!(known_unicast_mac(mac).is_err(), "{mac}");
-        }
-    }
-
     #[test]
     fn known_mac_bytes_must_be_six_bytes_nonzero_unicast() {
         assert_eq!(
