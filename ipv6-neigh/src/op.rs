@@ -273,33 +273,38 @@ fn merge_ipv6_leases(leases: &mut Leases, v6leases: &Value) {
             // Prefer the first eligible ULA address in the lease; GUA, PD, and
             // deprecated/expired addresses are ignored (PD is a prefix, not a
             // host address).
-            if let Some(addrs) = lease["ipv6-addr"].as_array() {
-                for addr in addrs {
+            let ula = lease["ipv6-addr"].as_array().and_then(|addrs| {
+                addrs.iter().find_map(|addr| {
                     if !address_has_usable_lifetime(addr) {
-                        continue;
+                        return None;
                     }
-                    let Some(addr) = addr["address"]
+                    let addr = addr["address"]
                         .as_str()
-                        .and_then(|s| s.parse::<Ipv6Addr>().ok())
-                    else {
-                        continue;
-                    };
-                    if if_ipv6_in_private_subnet(&addr) {
-                        leases.preferred_v6.entry(mac.clone()).or_insert(addr);
-                        break;
-                    }
-                }
-            }
+                        .and_then(|s| s.parse::<Ipv6Addr>().ok())?;
+                    if_ipv6_in_private_subnet(&addr).then_some(addr)
+                })
+            });
 
-            let Some(hostname) = lease["hostname"].as_str() else {
-                continue;
-            };
-            let hostname = sanitize_hostname(hostname);
-            if hostname.is_empty() {
-                continue;
+            let hostname = lease["hostname"]
+                .as_str()
+                .map(sanitize_hostname)
+                .filter(|hostname| !hostname.is_empty());
+            // IPv4 mappings take precedence, and a newly learned hostname needs
+            // the MAC key to remain owned.  If no hostname insertion is needed,
+            // the MAC can be moved into `preferred_v6` instead of cloned.
+            let needs_mac_for_hostname = hostname.is_some() && !leases.hostnames.contains_key(&mac);
+            if needs_mac_for_hostname {
+                if let Some(addr) = ula
+                    && !leases.preferred_v6.contains_key(&mac)
+                {
+                    leases.preferred_v6.insert(mac.clone(), addr);
+                }
+                if let Some(hostname) = hostname {
+                    leases.hostnames.entry(mac).or_insert(hostname);
+                }
+            } else if let Some(addr) = ula {
+                leases.preferred_v6.entry(mac).or_insert(addr);
             }
-            // IPv4 mapping takes precedence
-            leases.hostnames.entry(mac).or_insert(hostname);
         }
     }
 }
@@ -816,6 +821,75 @@ mod tests {
         assert_eq!(
             leases.preferred_v6.get("02:00:00:00:00:33"),
             Some(&"fd12:3456:789a::34".parse::<Ipv6Addr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn merge_ipv6_leases_records_ula_even_without_useful_hostname() {
+        let v = json!({
+            "interface": {
+                "lan": {
+                    "leases": [
+                        {
+                            "duid": "00030001020000000041",
+                            "hostname": "",
+                            "ipv6-addr": [{"address": "fd12:3456:789a::41"}]
+                        },
+                        {
+                            "duid": "00030001020000000042",
+                            "ipv6-addr": [{"address": "fd12:3456:789a::42"}]
+                        }
+                    ]
+                }
+            }
+        });
+        let mut leases = Leases::default();
+        merge_ipv6_leases(&mut leases, &v);
+
+        assert!(leases.hostnames.is_empty());
+        assert_eq!(
+            leases.preferred_v6.get("02:00:00:00:00:41"),
+            Some(&"fd12:3456:789a::41".parse::<Ipv6Addr>().unwrap())
+        );
+        assert_eq!(
+            leases.preferred_v6.get("02:00:00:00:00:42"),
+            Some(&"fd12:3456:789a::42".parse::<Ipv6Addr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn merge_ipv6_leases_keeps_first_ula_and_hostname_for_duplicate_mac() {
+        let v = json!({
+            "interface": {
+                "lan": {
+                    "leases": [
+                        {
+                            "duid": "00030001020000000051",
+                            "hostname": "first-name",
+                            "ipv6-addr": [{"address": "fd12:3456:789a::51"}]
+                        },
+                        {
+                            "duid": "00030001020000000051",
+                            "hostname": "second-name",
+                            "ipv6-addr": [{"address": "fd12:3456:789a::52"}]
+                        }
+                    ]
+                }
+            }
+        });
+        let mut leases = Leases::default();
+        merge_ipv6_leases(&mut leases, &v);
+
+        assert_eq!(
+            leases
+                .hostnames
+                .get("02:00:00:00:00:51")
+                .map(String::as_str),
+            Some("first-name")
+        );
+        assert_eq!(
+            leases.preferred_v6.get("02:00:00:00:00:51"),
+            Some(&"fd12:3456:789a::51".parse::<Ipv6Addr>().unwrap())
         );
     }
 }

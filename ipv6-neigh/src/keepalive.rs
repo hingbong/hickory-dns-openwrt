@@ -3,9 +3,7 @@ use crate::filter::{if_ipv6_in_private_subnet, ipv6_in_prefix, is_gua_ipv6};
 use crate::iface::is_addr_deprecated;
 use crate::observer::{CALIBRATION_INTERVAL, NeighbourEvent, Observer};
 use crate::probe::{ProbeFailures, probe_known_neighbour};
-use crate::types::{
-    LanPrefix, format_mac, parse_mac, should_track_neighbour, stable_jitter_offset,
-};
+use crate::types::{LanPrefix, parse_mac, should_track_neighbour, stable_jitter_offset};
 use futures::TryStreamExt;
 use log::{debug, warn};
 use netlink_packet_route::address::AddressAttribute;
@@ -38,7 +36,7 @@ pub(crate) struct Config {
     pub track_ula: bool,
 }
 struct Candidate {
-    mac: String,
+    mac: [u8; 6],
     state: Option<NeighbourState>,
     first_seen: Instant,
     last_confirmed: Option<Instant>,
@@ -53,7 +51,7 @@ struct Retired {
 #[derive(Default)]
 struct Candidates {
     entries: HashMap<Ipv6Addr, Candidate>,
-    tombstones: HashMap<(Ipv6Addr, String), Retired>,
+    tombstones: HashMap<(Ipv6Addr, [u8; 6]), Retired>,
     ifindex: Option<u32>,
     active: bool,
 }
@@ -64,7 +62,7 @@ pub(crate) struct Managed(Arc<Mutex<Candidates>>);
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CandidateSnapshot {
     pub(crate) ip: Ipv6Addr,
-    pub(crate) mac: String,
+    pub(crate) mac: [u8; 6],
     pub(crate) state: Option<NeighbourState>,
     pub(crate) last_confirmed_ago_secs: Option<u64>,
     pub(crate) attempts: u32,
@@ -87,7 +85,10 @@ impl Managed {
         let table = self.lock();
         table.active
             && table.ifindex == Some(ifindex)
-            && table.entries.get(&addr).is_some_and(|e| e.mac == mac)
+            && table
+                .entries
+                .get(&addr)
+                .is_some_and(|e| parse_mac(mac) == Some(e.mac))
     }
 
     /// Capture a read-only view of the current candidate and tombstone tables.
@@ -99,7 +100,7 @@ impl Managed {
             .iter()
             .map(|(addr, entry)| CandidateSnapshot {
                 ip: *addr,
-                mac: entry.mac.clone(),
+                mac: entry.mac,
                 state: entry.state,
                 last_confirmed_ago_secs: entry
                     .last_confirmed
@@ -116,15 +117,89 @@ impl Managed {
         }
     }
 }
+
+/// MAC address carried by a neighbour observation.
+///
+/// `Empty` preserves the legacy "missing or zero-length lladdr" sentinel,
+/// `Bytes` holds a six-byte address (which may still fail unicast validation),
+/// and `Invalid` marks an unusable non-empty length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ObservedMac {
+    Empty,
+    Bytes([u8; 6]),
+    Invalid,
+}
+
+impl ObservedMac {
+    fn from_raw(raw: &[u8]) -> Self {
+        if raw.is_empty() {
+            Self::Empty
+        } else {
+            match <[u8; 6]>::try_from(raw) {
+                Ok(bytes) => Self::Bytes(bytes),
+                Err(_) => Self::Invalid,
+            }
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn bytes(self) -> Option<[u8; 6]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::Empty | Self::Invalid => None,
+        }
+    }
+
+    fn valid_unicast(self) -> Option<[u8; 6]> {
+        let bytes = self.bytes()?;
+        let [first, ..] = bytes;
+        (bytes != [0; 6] && (first & 1) == 0).then_some(bytes)
+    }
+
+    fn matches(self, mac: [u8; 6]) -> bool {
+        self.bytes() == Some(mac)
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for ObservedMac {
+    fn from(mac: &str) -> Self {
+        if mac.is_empty() {
+            Self::Empty
+        } else {
+            parse_mac(mac).map_or(Self::Invalid, Self::Bytes)
+        }
+    }
+}
+
+fn mac_to_stack_str(mac: &[u8; 6]) -> [u8; 17] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 17];
+    for (index, byte) in mac.iter().enumerate() {
+        if index > 0 {
+            buf[index * 3 - 1] = b':';
+        }
+        buf[index * 3] = HEX[usize::from(byte >> 4)];
+        buf[index * 3 + 1] = HEX[usize::from(byte & 0x0f)];
+    }
+    buf
+}
+
 impl Candidates {
     fn observe(
         &mut self,
         addr: Ipv6Addr,
-        mac: &str,
+        mac: impl Into<ObservedMac>,
         state: NeighbourState,
         now: Instant,
         config: &Config,
     ) {
+        let mac = mac.into();
+        let mac_bytes = mac.bytes();
+        let mac_valid = mac.valid_unicast();
         // Respect administrative entries and learned ownership even when the
         // new owner's NUD state is not yet eligible for admission.
         if matches!(state, NeighbourState::Permanent | NeighbourState::Noarp) {
@@ -132,28 +207,30 @@ impl Candidates {
             self.tombstones.retain(|(ip, _), _| *ip != addr);
             return;
         }
-        if valid_mac(mac)
+        if let Some(valid) = mac_valid
             && self
                 .entries
                 .get(&addr)
-                .is_some_and(|entry| entry.mac != mac)
+                .is_some_and(|entry| entry.mac != valid)
         {
             self.entries.remove(&addr);
         }
-        if valid_mac(mac) {
+        if let Some(valid) = mac_valid
+            && !self.tombstones.is_empty()
+        {
             self.tombstones
-                .retain(|(ip, owner), _| *ip != addr || owner == mac);
+                .retain(|(ip, owner), _| *ip != addr || *owner == valid);
             if matches!(
                 state,
                 NeighbourState::Reachable | NeighbourState::Delay | NeighbourState::Probe
-            ) && let Some(retired) = self.tombstones.get_mut(&(addr, mac.to_owned()))
+            ) && let Some(retired) = self.tombstones.get_mut(&(addr, valid))
             {
                 retired.pending = false;
             }
         }
-        if !valid_mac(mac) || !should_track_neighbour(state, mac) {
+        if mac_valid.is_none() || !should_track_neighbour(state, !mac.is_empty()) {
             if let Some(entry) = self.entries.get_mut(&addr)
-                && (mac.is_empty() || entry.mac == mac)
+                && (mac.is_empty() || mac_bytes == Some(entry.mac))
             {
                 entry.state = if matches!(
                     state,
@@ -166,21 +243,15 @@ impl Candidates {
             }
             return;
         }
+        let Some(mac) = mac_valid else {
+            return;
+        };
         if let Some(entry) = self.entries.get_mut(&addr) {
             entry.state = Some(state);
             if state == NeighbourState::Reachable {
                 entry.last_confirmed = Some(now);
                 entry.attempts = 0;
             }
-            return;
-        }
-        let key = (addr, mac.to_owned());
-        if state != NeighbourState::Reachable
-            && self
-                .tombstones
-                .get(&key)
-                .is_some_and(|retired| retired.until > now)
-        {
             return;
         }
         if config.per_host == 0 || self.entries.len() >= MAX_CANDIDATES {
@@ -192,6 +263,15 @@ impl Candidates {
         let Some(family) = family_of(&addr) else {
             return;
         };
+        let key = (addr, mac);
+        if state != NeighbourState::Reachable
+            && self
+                .tombstones
+                .get(&key)
+                .is_some_and(|retired| retired.until > now)
+        {
+            return;
+        }
         if self
             .entries
             .iter()
@@ -221,14 +301,17 @@ impl Candidates {
             }
         }
         self.tombstones.remove(&key);
+        let mac_buf = mac_to_stack_str(&mac);
+        let mac_str = std::str::from_utf8(&mac_buf).expect("formatted MAC is ASCII");
         self.entries.insert(
             addr,
             Candidate {
-                mac: mac.to_owned(),
+                mac,
                 state: Some(state),
                 first_seen: now,
                 last_confirmed: (state == NeighbourState::Reachable).then_some(now),
-                next_due: now + stable_jitter_offset(mac, &addr.to_string(), config.interval_secs),
+                next_due: now
+                    + stable_jitter_offset(mac_str, &addr.to_string(), config.interval_secs),
                 attempts: 0,
             },
         );
@@ -236,15 +319,22 @@ impl Candidates {
 
     // A genuinely new STALE notification after retirement warrants one bounded
     // recovery probe. Repeated snapshots and our own PROBE events do not.
-    fn recovery_hint(&mut self, addr: Ipv6Addr, mac: &str, state: NeighbourState) {
+    fn recovery_hint(
+        &mut self,
+        addr: Ipv6Addr,
+        mac: impl Into<ObservedMac>,
+        state: NeighbourState,
+    ) {
+        let mac = mac.into();
         if state == NeighbourState::Stale
-            && valid_mac(mac)
-            && let Some(retired) = self.tombstones.get_mut(&(addr, mac.to_owned()))
+            && let Some(mac) = mac.valid_unicast()
+            && !self.tombstones.is_empty()
+            && let Some(retired) = self.tombstones.get_mut(&(addr, mac))
         {
             retired.pending = true;
         }
     }
-    fn recovery_due(&mut self, now: Instant) -> Option<(Ipv6Addr, String)> {
+    fn recovery_due(&mut self, now: Instant) -> Option<(Ipv6Addr, [u8; 6])> {
         let key = self
             .tombstones
             .iter()
@@ -252,16 +342,17 @@ impl Candidates {
             .min_by(|(key_a, entry_a), (key_b, entry_b)| {
                 (entry_a.next_retry, key_a).cmp(&(entry_b.next_retry, key_b))
             })
-            .map(|(key, _)| key.clone())?;
+            .map(|(key, _)| *key)?;
         let retired = self.tombstones.get_mut(&key)?;
         retired.pending = false;
         retired.next_retry = now + Duration::from_secs(60);
         Some(key)
     }
 
-    fn missing(&mut self, addr: Ipv6Addr, mac: &str) {
+    fn missing(&mut self, addr: Ipv6Addr, mac: impl Into<ObservedMac>) {
+        let mac = mac.into();
         if let Some(entry) = self.entries.get_mut(&addr)
-            && (mac.is_empty() || entry.mac == mac)
+            && (mac.is_empty() || mac.matches(entry.mac))
         {
             entry.state = None;
         }
@@ -288,7 +379,7 @@ impl Candidates {
                     .tombstones
                     .iter()
                     .min_by_key(|(_, retired)| retired.until)
-                    .map(|(key, _)| key.clone())
+                    .map(|(key, _)| *key)
             {
                 self.tombstones.remove(&key);
             }
@@ -345,12 +436,6 @@ fn retry_delay(interval: u64, attempts: u32) -> Duration {
             .saturating_mul(1u64 << (attempts.saturating_sub(1).min(5)))
             .min(interval.max(60)),
     )
-}
-fn valid_mac(mac: &str) -> bool {
-    parse_mac(mac).is_some_and(|bytes| {
-        let [first, ..] = bytes;
-        bytes != [0; 6] && (first & 1) == 0
-    })
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
@@ -440,7 +525,7 @@ async fn scope(
     .await
     .map_err(|_| "interface snapshot timed out".to_owned())?
 }
-fn observation(message: &NeighbourMessage, scope: &Scope) -> Option<(Ipv6Addr, String)> {
+fn observation(message: &NeighbourMessage, scope: &Scope) -> Option<(Ipv6Addr, ObservedMac)> {
     if crate::should_skip_route_type(message.header.kind) {
         return None;
     }
@@ -455,21 +540,21 @@ fn observation(message: &NeighbourMessage, scope: &Scope) -> Option<(Ipv6Addr, S
         .attributes
         .iter()
         .find_map(|attr| match attr {
-            NeighbourAttribute::LinkLayerAddress(mac) => Some(format_mac(mac)),
+            NeighbourAttribute::LinkLayerAddress(mac) => Some(ObservedMac::from_raw(mac)),
             _ => None,
         })
-        .unwrap_or_default();
+        .unwrap_or(ObservedMac::Empty);
     Some((addr, mac))
 }
 
-type Observation = (Ipv6Addr, String, NeighbourState, Instant);
+type Observation = (Ipv6Addr, ObservedMac, NeighbourState, Instant);
 
 fn sort_observations(observations: &mut [Observation]) {
     observations.sort_by(|a, b| {
-        (a.2 != NeighbourState::Reachable, a.0, &a.1).cmp(&(
+        (a.2 != NeighbourState::Reachable, a.0, a.1).cmp(&(
             b.2 != NeighbourState::Reachable,
             b.0,
-            &b.1,
+            b.1,
         ))
     });
 }
@@ -505,7 +590,7 @@ fn apply_snapshot(
     }
     sort_observations(&mut observations);
     for (addr, mac, state, observed_at) in observations {
-        table.observe(addr, &mac, state, observed_at, config);
+        table.observe(addr, mac, state, observed_at, config);
     }
 }
 pub(crate) async fn run(config: Config, observer: Observer, managed: Managed) {
@@ -558,7 +643,7 @@ fn recovery_due_within_budget(
     candidates: &mut Candidates,
     deadline: Instant,
     now: Instant,
-) -> Option<(Ipv6Addr, String)> {
+) -> Option<(Ipv6Addr, [u8; 6])> {
     if deadline.saturating_duration_since(now).is_zero() {
         return None;
     }
@@ -618,19 +703,19 @@ async fn connected(
                         if let Some((addr, mac)) = observation(message, scope) {
                             candidates.observe(
                                 addr,
-                                &mac,
+                                mac,
                                 message.header.state,
                                 observed_at,
                                 config,
                             );
                             if live_event {
-                                candidates.recovery_hint(addr, &mac, message.header.state);
+                                candidates.recovery_hint(addr, mac, message.header.state);
                             }
                         }
                     }
                     NeighbourEvent::Del(message) => {
                         if let Some((addr, mac)) = observation(&message, scope) {
-                            candidates.missing(addr, &mac);
+                            candidates.missing(addr, mac);
                         }
                     }
                 }
@@ -661,12 +746,12 @@ async fn connected(
                     let (mac, state) = {
                         let mut candidates = managed.lock();
                         match looked_up {
-                            None => candidates.missing(addr, ""),
+                            None => candidates.missing(addr, ObservedMac::Empty),
                             Some(entry) => {
                                 if let Some((addr, mac)) = observation(&entry.message, scope) {
                                     candidates.observe(
                                         addr,
-                                        &mac,
+                                        mac,
                                         entry.message.header.state,
                                         entry.observed_at,
                                         config,
@@ -677,7 +762,7 @@ async fn connected(
                             }
                         }
                         let Some(entry) = candidates.entries.get(&addr) else { continue; };
-                        (entry.mac.clone(), entry.state)
+                        (entry.mac, entry.state)
                     };
                     let Some(result) = probe_within_budget(
                         tick_deadline,
@@ -685,7 +770,7 @@ async fn connected(
                             &handle,
                             scope.ifindex,
                             IpAddr::V6(addr),
-                            &mac,
+                            mac,
                             state,
                         ),
                     )
@@ -716,7 +801,7 @@ async fn connected(
                             let Some((_, owner)) = observation(&entry.message, scope) else {
                                 continue;
                             };
-                            if !owner.is_empty() && owner != mac { continue; }
+                            if !owner.is_empty() && !owner.matches(mac) { continue; }
                             Some(entry.message.header.state)
                         }
                     };
@@ -726,7 +811,7 @@ async fn connected(
                             &handle,
                             scope.ifindex,
                             IpAddr::V6(addr),
-                            &mac,
+                            mac,
                             state,
                         ),
                     )
@@ -757,6 +842,22 @@ mod tests {
         Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, n)
     }
     const MAC: &str = "02:00:00:00:00:01";
+    const MAC_BYTES: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+
+    #[test]
+    fn stack_mac_format_matches_canonical_hex() {
+        let buf = mac_to_stack_str(&MAC_BYTES);
+        let formatted = std::str::from_utf8(&buf).unwrap();
+        assert_eq!(formatted, MAC);
+        assert_eq!(
+            mac_to_stack_str(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            *b"aa:bb:cc:dd:ee:ff"
+        );
+        assert_eq!(
+            stable_jitter_offset(formatted, "fd0f::1", 15),
+            stable_jitter_offset(MAC, "fd0f::1", 15)
+        );
+    }
 
     #[test]
     fn active_nud_cancels_retired_recovery_and_full_confirmed_set_stays_stable() {
@@ -789,7 +890,7 @@ mod tests {
         table.recovery_hint(addr(1), MAC, NeighbourState::Probe);
         assert!(table.recovery_due(expired).is_none()); // own request isn't evidence
         table.recovery_hint(addr(1), MAC, NeighbourState::Stale);
-        assert_eq!(table.recovery_due(expired), Some((addr(1), MAC.into())));
+        assert_eq!(table.recovery_due(expired), Some((addr(1), MAC_BYTES)));
         table.recovery_hint(addr(1), MAC, NeighbourState::Stale);
         assert!(
             table
@@ -997,7 +1098,7 @@ mod tests {
             &config,
         );
         table.missing(addr(1), "");
-        assert_eq!(table.entries[&addr(1)].mac, MAC);
+        assert_eq!(table.entries[&addr(1)].mac, MAC_BYTES);
         assert_eq!(table.entries[&addr(1)].state, None);
         table.expire(now + Duration::from_secs(1799), &config);
         assert_eq!(table.entries.len(), 1);
@@ -1037,7 +1138,10 @@ mod tests {
         table.observe(addr(1), MAC, NeighbourState::Stale, now, &config);
         let new_mac = "02:00:00:00:00:02";
         table.observe(addr(1), new_mac, NeighbourState::Reachable, now, &config);
-        assert_eq!(table.entries[&addr(1)].mac, new_mac);
+        assert_eq!(
+            table.entries[&addr(1)].mac,
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x02]
+        );
         for mac in ["", "00:00:00:00:00:00", "01:00:00:00:00:01", "bad"] {
             table.observe(addr(2), mac, NeighbourState::Reachable, now, &config);
         }
@@ -1060,7 +1164,7 @@ mod tests {
         assert!(table.entries.is_empty());
         let retired = table
             .tombstones
-            .get(&(addr(1), MAC.to_owned()))
+            .get(&(addr(1), MAC_BYTES))
             .expect("expired candidate is tombstoned under its MAC");
         assert_eq!(
             retired.until,
@@ -1076,6 +1180,8 @@ mod tests {
         let now = Instant::now();
         let mac_a = "02:00:00:00:00:01";
         let mac_b = "02:00:00:00:00:02";
+        let mac_a_bytes = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let mac_b_bytes = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
         table.observe(addr(2), mac_b, NeighbourState::Stale, now, &config);
         table.observe(addr(1), mac_a, NeighbourState::Stale, now, &config);
         let expired = now + Duration::from_secs(config.retention_secs);
@@ -1084,33 +1190,27 @@ mod tests {
         table.recovery_hint(addr(1), mac_a, NeighbourState::Stale);
         let query_at = expired + Duration::from_secs(1);
         // Same next_retry: the lexicographically smaller (address, mac) wins.
-        assert_eq!(
-            table.recovery_due(query_at),
-            Some((addr(1), mac_a.to_owned()))
-        );
-        assert!(!table.tombstones[&(addr(1), mac_a.to_owned())].pending);
-        assert!(table.tombstones[&(addr(2), mac_b.to_owned())].pending);
+        assert_eq!(table.recovery_due(query_at), Some((addr(1), mac_a_bytes)));
+        assert!(!table.tombstones[&(addr(1), mac_a_bytes)].pending);
+        assert!(table.tombstones[&(addr(2), mac_b_bytes)].pending);
         // The winner was rescheduled; the remaining pending tombstone is next.
-        assert_eq!(
-            table.recovery_due(query_at),
-            Some((addr(2), mac_b.to_owned()))
-        );
+        assert_eq!(table.recovery_due(query_at), Some((addr(2), mac_b_bytes)));
         // An earlier next_retry wins even when its key sorts later.
         table.recovery_hint(addr(1), mac_a, NeighbourState::Stale);
         table.recovery_hint(addr(2), mac_b, NeighbourState::Stale);
         table
             .tombstones
-            .get_mut(&(addr(1), mac_a.to_owned()))
+            .get_mut(&(addr(1), mac_a_bytes))
             .expect("addr(1) tombstone exists")
             .next_retry = query_at + Duration::from_secs(5);
         table
             .tombstones
-            .get_mut(&(addr(2), mac_b.to_owned()))
+            .get_mut(&(addr(2), mac_b_bytes))
             .expect("addr(2) tombstone exists")
             .next_retry = query_at;
         assert_eq!(
             table.recovery_due(query_at + Duration::from_secs(10)),
-            Some((addr(2), mac_b.to_owned()))
+            Some((addr(2), mac_b_bytes))
         );
     }
     #[test]
@@ -1119,25 +1219,25 @@ mod tests {
         let mut observations: Vec<Observation> = vec![
             (
                 addr(2),
-                "02:00:00:00:00:02".to_owned(),
+                ObservedMac::from("02:00:00:00:00:02"),
                 NeighbourState::Reachable,
                 now,
             ),
             (
                 addr(2),
-                "02:00:00:00:00:01".to_owned(),
+                ObservedMac::from("02:00:00:00:00:01"),
                 NeighbourState::Reachable,
                 now,
             ),
             (
                 addr(1),
-                "02:00:00:00:00:09".to_owned(),
+                ObservedMac::from("02:00:00:00:00:09"),
                 NeighbourState::Stale,
                 now,
             ),
             (
                 addr(1),
-                "02:00:00:00:00:01".to_owned(),
+                ObservedMac::from("02:00:00:00:00:01"),
                 NeighbourState::Reachable,
                 now,
             ),
@@ -1145,15 +1245,31 @@ mod tests {
         sort_observations(&mut observations);
         let order: Vec<_> = observations
             .iter()
-            .map(|(addr, mac, state, _)| (*addr, mac.as_str(), *state))
+            .map(|(addr, mac, state, _)| (*addr, *mac, *state))
             .collect();
         assert_eq!(
             order,
             vec![
-                (addr(1), "02:00:00:00:00:01", NeighbourState::Reachable),
-                (addr(2), "02:00:00:00:00:01", NeighbourState::Reachable),
-                (addr(2), "02:00:00:00:00:02", NeighbourState::Reachable),
-                (addr(1), "02:00:00:00:00:09", NeighbourState::Stale),
+                (
+                    addr(1),
+                    ObservedMac::from("02:00:00:00:00:01"),
+                    NeighbourState::Reachable
+                ),
+                (
+                    addr(2),
+                    ObservedMac::from("02:00:00:00:00:01"),
+                    NeighbourState::Reachable
+                ),
+                (
+                    addr(2),
+                    ObservedMac::from("02:00:00:00:00:02"),
+                    NeighbourState::Reachable
+                ),
+                (
+                    addr(1),
+                    ObservedMac::from("02:00:00:00:00:09"),
+                    NeighbourState::Stale
+                ),
             ]
         );
     }
@@ -1280,7 +1396,7 @@ mod tests {
         table.observe(ula, MAC, NeighbourState::Stale, expired, &config);
         assert!(table.entries.is_empty()); // a dump alone cannot revive it
         table.recovery_hint(ula, MAC, NeighbourState::Stale);
-        assert_eq!(table.recovery_due(expired), Some((ula, MAC.into())));
+        assert_eq!(table.recovery_due(expired), Some((ula, MAC_BYTES)));
         table.observe(ula, MAC, NeighbourState::Reachable, expired, &config);
         assert_eq!(table.entries[&ula].last_confirmed, Some(expired));
     }
@@ -1328,7 +1444,7 @@ mod tests {
             table.attempted(addr(1), now, &config, true);
             table.observe(addr(2), MAC, NeighbourState::Probe, now, &config);
             table.tombstones.insert(
-                (addr(3), MAC.to_owned()),
+                (addr(3), MAC_BYTES),
                 Retired {
                     until: now + Duration::from_secs(60),
                     next_retry: now,
@@ -1346,7 +1462,7 @@ mod tests {
             .iter()
             .find(|candidate| candidate.ip == addr(1))
             .expect("confirmed candidate is present");
-        assert_eq!(confirmed.mac, MAC);
+        assert_eq!(confirmed.mac, MAC_BYTES);
         assert_eq!(confirmed.state, Some(NeighbourState::Reachable));
         assert_eq!(confirmed.attempts, 1);
         assert!(
@@ -1428,7 +1544,7 @@ mod tests {
         let expired = now + Duration::from_secs(1800);
         table.expire(expired, &config);
         table.recovery_hint(addr(1), MAC, NeighbourState::Stale);
-        let key = (addr(1), MAC.to_owned());
+        let key = (addr(1), MAC_BYTES);
         assert!(
             table
                 .tombstones
@@ -1448,7 +1564,7 @@ mod tests {
         let available = expired + Duration::from_secs(1);
         assert_eq!(
             recovery_due_within_budget(&mut table, available, expired),
-            Some((addr(1), MAC.to_owned()))
+            Some((addr(1), MAC_BYTES))
         );
         assert!(!table.tombstones[&key].pending);
         assert!(recovery_due_within_budget(&mut table, available, expired).is_none());

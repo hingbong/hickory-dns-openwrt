@@ -1,10 +1,10 @@
-use netlink_packet_route::neighbour::{NeighbourAddress, NeighbourState};
+use netlink_packet_route::neighbour::NeighbourState;
 use netlink_packet_route::route::RouteType;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 pub(crate) const RTNLGRP_NEIGH: u32 = 3;
@@ -64,8 +64,8 @@ pub(crate) fn parse_mac(s: &str) -> Option<[u8; 6]> {
 /// while FAILED/INCOMPLETE/NONE carry no usable reachability.  FAILED
 /// notifications usually arrive without a link-layer address, hence the
 /// empty-MAC guard.  Address-family admission is decided by the keepalive scope.
-pub(crate) fn should_track_neighbour(state: NeighbourState, mac: &str) -> bool {
-    !mac.is_empty()
+pub(crate) fn should_track_neighbour(state: NeighbourState, mac_present: bool) -> bool {
+    mac_present
         && matches!(
             state,
             NeighbourState::Reachable
@@ -80,7 +80,7 @@ pub(crate) struct Neigh {
     pub(crate) ifindex: u32,
     pub(crate) state: NeighbourState,
     pub(crate) kind: RouteType,
-    pub(crate) inet: NeighbourAddress,
+    pub(crate) inet: IpAddr,
     pub(crate) mac: String,
     pub(crate) observed_at: Instant,
 }
@@ -98,7 +98,6 @@ pub(crate) struct LanPrefix {
 ///   dump when the kernel reports Reachable) -- true reachability signal
 /// - next_probe_due: computed by the scheduler; next time this entry should be probed
 pub(crate) struct RegisteredEntry {
-    pub(crate) hostname: String,
     /// MAC address from the neighbour entry; used to detect DHCP hostname renames.
     pub(crate) mac: String,
     pub(crate) last_confirmed: Instant,
@@ -158,6 +157,30 @@ impl<V> HostIpMap<V> {
             self.entries.remove(hostname);
         }
         value
+    }
+
+    /// Remove an entry and return its stored `(hostname, ip)` key with the value.
+    ///
+    /// The stored inner IP key is moved out directly. The outer hostname key is
+    /// moved out when the hostname bucket becomes empty, and cloned only when
+    /// other IP entries keep the bucket alive.
+    pub(crate) fn remove_entry(
+        &mut self,
+        hostname: &str,
+        ip: &str,
+    ) -> Option<((String, String), V)> {
+        let (by_ip_empty, ip_key, value) = {
+            let by_ip = self.entries.get_mut(hostname)?;
+            let (ip_key, value) = by_ip.remove_entry(ip)?;
+            (by_ip.is_empty(), ip_key, value)
+        };
+        let hostname_key = if by_ip_empty {
+            let (stored_hostname, _) = self.entries.remove_entry(hostname)?;
+            stored_hostname
+        } else {
+            hostname.to_owned()
+        };
+        Some(((hostname_key, ip_key), value))
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = ((&str, &str), &V)> {
@@ -278,7 +301,7 @@ mod tests {
             NeighbourState::Delay,
             NeighbourState::Probe,
         ] {
-            assert!(should_track_neighbour(state, "aa:bb:cc:dd:ee:ff"));
+            assert!(should_track_neighbour(state, true));
         }
     }
 
@@ -290,7 +313,7 @@ mod tests {
             NeighbourState::Delay,
             NeighbourState::Probe,
         ] {
-            assert!(!should_track_neighbour(state, ""));
+            assert!(!should_track_neighbour(state, false));
         }
     }
 
@@ -303,7 +326,7 @@ mod tests {
             NeighbourState::Incomplete,
             NeighbourState::None,
         ] {
-            assert!(!should_track_neighbour(state, "aa:bb:cc:dd:ee:ff"));
+            assert!(!should_track_neighbour(state, true));
         }
     }
 
@@ -349,5 +372,24 @@ mod tests {
             *value += 1;
         }
         assert_eq!(map.get("host", "10.0.0.5"), Some(&2));
+    }
+
+    #[test]
+    fn host_ip_map_remove_entry_returns_stored_keys_and_cleans_up() {
+        let mut map = HostIpMap::new();
+        map.insert(("host".to_owned(), "10.0.0.5".to_owned()), 1);
+        map.insert(("host".to_owned(), "fd00::1".to_owned()), 2);
+
+        let ((host, ip), value) = map.remove_entry("host", "10.0.0.5").expect("entry exists");
+        assert_eq!((host.as_str(), ip.as_str()), ("host", "10.0.0.5"));
+        assert_eq!(value, 1);
+        assert!(map.contains_key("host", "fd00::1"));
+        assert_eq!(map.remove_entry("host", "10.0.0.5"), None);
+        assert!(map.contains_key("host", "fd00::1"));
+
+        let ((host, ip), value) = map.remove_entry("host", "fd00::1").expect("entry exists");
+        assert_eq!((host.as_str(), ip.as_str()), ("host", "fd00::1"));
+        assert_eq!(value, 2);
+        assert!(map.iter().next().is_none());
     }
 }
