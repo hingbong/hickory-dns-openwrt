@@ -1,0 +1,38 @@
+# Dependabot version updates for this OpenWrt feed.
+#
+# - cargo updates the ipv6-neigh crate (ipv6-neigh/Cargo.toml + Cargo.lock).
+# - github-actions updates the actions used by the workflows.
+# - hickory-dns is pinned via HICKORY_COMMIT in hickory-dns/Makefile and
+#   updated together with ipv6-neigh's hickory-proto git dependency by
+#   .github/workflows/update-hickory-dns.yml, so it is not managed here.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /ipv6-neigh
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      cargo-minor-and-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      # Tracks HICKORY_COMMIT in hickory-dns/Makefile; bumping the git rev
+      # alone would desynchronize the package from the server build.
+      - dependency-name: hickory-proto
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      github-actions-minor-and-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
