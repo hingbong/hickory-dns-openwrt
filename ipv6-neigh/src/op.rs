@@ -142,8 +142,10 @@ fn sanitize_hostname(raw: &str) -> String {
         .collect::<Vec<&str>>()
         .join("-");
     // Truncate to 63 chars (max DNS label length), then strip a trailing '-'.
-    let truncated: String = collapsed.chars().take(63).collect();
-    truncated.trim_end_matches('-').to_owned()
+    let mut truncated: String = collapsed.chars().take(63).collect();
+    let trimmed_len: usize = truncated.trim_end_matches('-').len();
+    truncated.truncate(trimmed_len);
+    truncated
 }
 
 /// Extract a MAC address from a DHCPv6 DUID string.

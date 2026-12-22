@@ -1,5 +1,6 @@
 use netlink_packet_route::neighbour::NeighbourState;
 use netlink_packet_route::route::RouteType;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt::{self, Write};
@@ -239,22 +240,24 @@ impl<V> HostIpMap<V> {
     ///
     /// The stored inner IP key is moved out directly. The outer hostname key is
     /// moved out when the hostname bucket becomes empty, and cloned only when
-    /// other IP entries keep the bucket alive.
-    pub(crate) fn remove_entry(
+    /// other IP entries keep the bucket alive and the caller passed a borrowed
+    /// hostname; an owned hostname is moved into the result instead.
+    pub(crate) fn remove_entry<'a>(
         &mut self,
-        hostname: &str,
+        hostname: impl Into<Cow<'a, str>>,
         ip: &str,
     ) -> Option<((String, String), V)> {
+        let hostname = hostname.into();
         let (by_ip_empty, ip_key, value) = {
-            let by_ip = self.entries.get_mut(hostname)?;
+            let by_ip = self.entries.get_mut(hostname.as_ref())?;
             let (ip_key, value) = by_ip.remove_entry(ip)?;
             (by_ip.is_empty(), ip_key, value)
         };
         let hostname_key = if by_ip_empty {
-            let (stored_hostname, _) = self.entries.remove_entry(hostname)?;
+            let (stored_hostname, _) = self.entries.remove_entry(hostname.as_ref())?;
             stored_hostname
         } else {
-            hostname.to_owned()
+            hostname.into_owned()
         };
         Some(((hostname_key, ip_key), value))
     }
@@ -486,5 +489,19 @@ mod tests {
         assert_eq!((host.as_str(), ip.as_str()), ("host", "fd00::1"));
         assert_eq!(value, 2);
         assert!(map.iter().next().is_none());
+    }
+
+    #[test]
+    fn host_ip_map_remove_entry_accepts_owned_hostname() {
+        let mut map = HostIpMap::new();
+        map.insert(("host".to_owned(), "10.0.0.5".to_owned()), 1);
+        map.insert(("host".to_owned(), "fd00::1".to_owned()), 2);
+
+        let ((host, ip), value) = map
+            .remove_entry("host".to_owned(), "10.0.0.5")
+            .expect("entry exists");
+        assert_eq!((host.as_str(), ip.as_str()), ("host", "10.0.0.5"));
+        assert_eq!(value, 1);
+        assert!(map.contains_key("host", "fd00::1"));
     }
 }

@@ -188,7 +188,7 @@ fn remove_registered_key(
 ) -> Option<((String, String), RegisteredEntry)> {
     if let Some(mac) = mac.bytes()
         && let Some(hostname) = leases.get(&mac)
-        && let Some(removed) = registered.remove_entry(hostname, ip_str)
+        && let Some(removed) = registered.remove_entry(hostname.as_str(), ip_str)
     {
         return Some(removed);
     }
@@ -201,7 +201,7 @@ fn remove_registered_key(
         }),
         ObservedMac::Invalid => None,
     }?;
-    registered.remove_entry(&hostname, ip_str)
+    registered.remove_entry(hostname, ip_str)
 }
 
 fn displaced_records(
@@ -476,11 +476,13 @@ fn merge_refreshed_leases(
         });
     }
     for (mac, hostname) in new_leases {
-        // Reuse the existing hostname buffer when the MAC is already known;
-        // new MACs move their owned strings directly into the table.
+        // Leave an unchanged hostname in place; a renamed one moves the new
+        // string in.  New MACs move their owned strings directly into the table.
         match leases.entry(mac) {
             Entry::Occupied(mut occupied) => {
-                occupied.get_mut().clone_from(&hostname);
+                if occupied.get() != &hostname {
+                    occupied.insert(hostname);
+                }
             }
             Entry::Vacant(vacant) => {
                 vacant.insert(hostname);

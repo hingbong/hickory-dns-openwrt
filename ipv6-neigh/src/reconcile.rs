@@ -130,16 +130,16 @@ pub(crate) fn prefers_new_ula(
 /// Keys whose new hostname is not registered yet are skipped here so the
 /// periodic cleanup does not repeatedly allocate keys that `prune_renamed`
 /// would discard.
-fn renamed_keys(
+fn renamed_keys<'a>(
     registered: &HostIpMap<RegisteredEntry>,
-    leases: &HashMap<[u8; 6], String>,
-) -> Vec<((String, String), String)> {
+    leases: &'a HashMap<[u8; 6], String>,
+) -> Vec<((String, String), &'a str)> {
     registered
         .iter()
         .filter_map(|(key, entry)| {
             let current = leases.get(&entry.mac)?;
             (current.as_str() != key.0 && registered.contains_key(current.as_str(), key.1))
-                .then(|| ((key.0.to_owned(), key.1.to_owned()), current.clone()))
+                .then(|| ((key.0.to_owned(), key.1.to_owned()), current.as_str()))
         })
         .collect()
 }

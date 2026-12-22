@@ -819,18 +819,19 @@ mod tests {
         message
     }
 
-    fn sign_response(mut response: Message, signer: &TSigner, request: &Message) -> Message {
-        let request_tsig = request
+    fn sign_response(mut response: Message, signer: TSigner, request: &Message) -> Message {
+        // Borrow the request TSIG and clone only the MAC; the rest of the
+        // RDATA is not used to sign the response.
+        let request_tsig = &request
             .signature()
             .expect("test request is TSIG-signed")
-            .data
-            .clone();
+            .data;
         let unsigned = response.to_vec().expect("encode unsigned test response");
         let context = TSigResponseContext::new(
             request.metadata.id,
             request_tsig.time,
-            signer.clone(),
-            request_tsig.mac,
+            signer,
+            request_tsig.mac.clone(),
             None,
         );
         let signature = context.sign(&unsigned).expect("sign test response");
@@ -1288,7 +1289,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (_, request) = read_tcp_message(&mut stream).await.unwrap();
             let response = Message::response(request.metadata.id, request.metadata.op_code);
-            let signed = sign_response(response, &signer, &request);
+            let signed = sign_response(response, signer, &request);
             send_frame(&mut stream, &signed.to_vec().unwrap())
                 .await
                 .unwrap();
@@ -1339,7 +1340,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (_, request) = read_tcp_message(&mut stream).await.unwrap();
             let response = Message::response(request.metadata.id, request.metadata.op_code);
-            let mut signed = sign_response(response, &signer, &request);
+            let mut signed = sign_response(response, signer, &request);
             signed.metadata.id = request.metadata.id.wrapping_add(1);
             send_frame(&mut stream, &signed.to_vec().unwrap())
                 .await
@@ -1371,7 +1372,7 @@ mod tests {
             response.add_answer(opening.clone());
             response.add_answer(a_record("host.lan.", Ipv4Addr::new(192, 168, 1, 30)));
             response.add_answer(opening);
-            let signed = sign_response(response, &signer, &request);
+            let signed = sign_response(response, signer, &request);
             send_frame(&mut stream, &signed.to_vec().unwrap())
                 .await
                 .unwrap();
@@ -1409,7 +1410,7 @@ mod tests {
             response.add_answer(opening.clone());
             response.add_answer(a_record("host.lan.", Ipv4Addr::new(192, 168, 1, 30)));
             response.add_answer(opening);
-            let signed = sign_response(response, &signer, &request);
+            let signed = sign_response(response, signer, &request);
             send_frame(&mut stream, &signed.to_vec().unwrap())
                 .await
                 .unwrap();
@@ -1468,7 +1469,7 @@ mod tests {
             response.add_answer(opening.clone());
             response.add_answer(a_record("host.lan.", Ipv4Addr::new(192, 168, 1, 30)));
             response.add_answer(opening);
-            let mut signed = sign_response(response, &signer, &request);
+            let mut signed = sign_response(response, signer, &request);
             let answer = signed
                 .answers
                 .get_mut(1)
