@@ -11,7 +11,7 @@ netlink-sys = { version = "0.9" }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "net", "time", "io-util", "sync", "fs"] }
 futures = "0.3.34"
 netlink-packet-route = { version = "0.34" }
-netlink-packet-core = { version = "0.9" }
+netlink-packet-core = { version = "1.0" }
 clap = { version = "4.6.10", default-features = false, features = ["cargo", "derive", "help", "std", "suggestions"] }
 hickory-proto = { git = "https://github.com/hickory-dns/hickory-dns.git", rev = "37947bff515213785cabec32af591b523c84a672", features = ["dnssec-aws-lc-rs"] }
 ubus = "0.99.0"
