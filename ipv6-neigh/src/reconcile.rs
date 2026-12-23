@@ -308,9 +308,9 @@ pub(crate) async fn reconcile_dns(
 
     for (hostname, ip) in dns_records {
         let Some(&lease_hostname) = lease_hostnames.get(hostname.as_str()) else {
-            last_axfr_hostnames.insert(hostname);
             continue;
         };
+        // Only leased hostnames are tracked for DHCP lease retention.
         last_axfr_hostnames.insert(hostname);
         let passes = match ip {
             IpAddr::V6(addr) => {

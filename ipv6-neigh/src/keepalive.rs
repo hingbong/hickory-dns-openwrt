@@ -111,6 +111,27 @@ impl Managed {
             tombstones_count: table.tombstones.len(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_candidate(
+        &self,
+        addr: Ipv6Addr,
+        mac: [u8; 6],
+        state: NeighbourState,
+    ) {
+        let now = Instant::now();
+        self.lock().entries.insert(
+            addr,
+            Candidate {
+                mac,
+                state: Some(state),
+                first_seen: now,
+                last_confirmed: Some(now),
+                next_due: now,
+                attempts: 1,
+            },
+        );
+    }
 }
 
 impl Candidates {

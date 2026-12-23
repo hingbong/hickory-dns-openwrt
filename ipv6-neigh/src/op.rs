@@ -135,7 +135,7 @@ fn sanitize_hostname(raw: &str) -> String {
             out.push(ch);
         }
     }
-    let trimmed_len = out.trim_end_matches('-').len();
+    let trimmed_len: usize = out.trim_end_matches('-').len();
     out.truncate(trimmed_len);
     out
 }

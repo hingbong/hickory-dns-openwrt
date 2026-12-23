@@ -609,8 +609,8 @@ fn ipv4_zone_name(net: Ipv4Addr, prefix_len: u8) -> Name {
 
 /// Extract lowercased relative name under the zone apex; None for apex or out-of-zone names.
 fn extract_hostname(name: &Name, zone: &Name) -> Option<String> {
-    let zone_labels = zone.iter().len();
-    let rel_labels = name.iter().len().checked_sub(zone_labels)?;
+    let zone_labels: usize = zone.iter().len();
+    let rel_labels: usize = name.iter().len().checked_sub(zone_labels)?;
     if zone_labels == 0 || rel_labels == 0 || !zone.zone_of(name) {
         return None;
     }
@@ -809,6 +809,18 @@ mod tests {
         assert_eq!(
             extract_hostname(&Name::from_ascii("foo.example.").unwrap(), &zone),
             None
+        );
+    }
+
+    #[test]
+    fn extract_hostname_rejects_root_zone_and_accepts_non_fqdn() {
+        assert_eq!(
+            extract_hostname(&Name::from_ascii("foo.lan.").unwrap(), &Name::root()),
+            None
+        );
+        assert_eq!(
+            extract_hostname(&Name::from_ascii("foo.lan").unwrap(), &test_zone()).as_deref(),
+            Some("foo")
         );
     }
 

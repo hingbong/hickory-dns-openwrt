@@ -1826,6 +1826,23 @@ mod tests {
         assert_eq!(entries[0]["hostname"], "laptop");
         assert_eq!(entries[1]["mac"], "02:00:00:00:00:02");
         assert_eq!(status["preferred_v6"][0]["mac"], "02:00:00:00:00:02");
+        assert_eq!(status["preferred_v6"][0]["addr"], "fd00::2");
+    }
+
+    #[test]
+    fn status_keepalive_formats_candidate_ip_as_canonical_string() {
+        let managed = keepalive::Managed::default();
+        managed.insert_test_candidate(
+            "2001:db8::2".parse().unwrap(),
+            test_mac("02:00:00:00:00:09"),
+            NeighbourState::Reachable,
+        );
+
+        let status = status_keepalive(true, &managed);
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["candidates_count"], 1);
+        assert_eq!(status["candidates"][0]["ip"], "2001:db8::2");
+        assert_eq!(status["candidates"][0]["mac"], "02:00:00:00:00:09");
     }
 
     #[test]
