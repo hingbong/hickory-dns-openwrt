@@ -10,10 +10,10 @@ on:
       - "ipv6-neigh/**"
   workflow_dispatch:
 
-# ubuntu-latest on a public repo is a free 4 vCPU / 16 GB VM, so Cargo already
-# defaults to -j 4 and raising the thread count only oversubscribes the cores.
-# Run unit tests and clippy as separate jobs to get one VM each, and skip debug
-# info and incremental compilation, which only add work to a fresh CI build.
+# ubuntu-26.04-arm on a public repo is a free 4 vCPU / 16 GB arm64 VM, so Cargo
+# already defaults to -j 4 and raising the thread count only oversubscribes the
+# cores. Run unit tests and clippy as separate jobs to get one VM each, and skip
+# debug info and incremental compilation, which only add work to a fresh CI build.
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
@@ -21,7 +21,7 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -34,7 +34,7 @@ jobs:
         run: cargo test --locked
 
   clippy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@v7
