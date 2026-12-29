@@ -40,6 +40,7 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
           CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "false"
+          CARGO_PROFILE_RELEASE_STRIP: "true"
           RUSTFLAGS: "-C target-cpu=cortex-a53 -C target-feature=+crc,+aes,+sha2 -C link-arg=--fix-cortex-a53-843419"
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
           CC_aarch64_unknown_linux_musl: aarch64-linux-musl-gcc
