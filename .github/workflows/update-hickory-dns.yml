@@ -5,7 +5,7 @@ on:
 
 jobs:
   update-hickory-dns:
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-26.04-arm
     steps:
       - name: Checkout this repo
         uses: actions/checkout@v7
@@ -69,3 +69,10 @@ jobs:
           commit_message: "chore: update hickory-dns to ${{ env.PKG_VERSION }} (${{ env.LATEST_COMMIT }})"
           file_pattern: hickory-dns/Makefile ipv6-neigh/Cargo.toml ipv6-neigh/Cargo.lock
           branch: ${{ github.ref_name }}
+
+      # Run after the bump is pushed so the pinned commit is recorded even when
+      # the upstream API changed and the source needs a follow-up fix. A failing
+      # check leaves the workflow red to signal that adaptation is required.
+      - name: Check ipv6-neigh against hickory-proto
+        working-directory: ipv6-neigh
+        run: cargo check --locked
